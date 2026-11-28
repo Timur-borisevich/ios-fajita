@@ -96,3 +96,5 @@ def main():
 if __name__ == '__main__':
     sys.exit(main())
 
+
+# dipper port: board constants live in tools/dipper.env
