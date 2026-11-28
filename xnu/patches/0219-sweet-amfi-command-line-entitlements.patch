@@ -1,0 +1,159 @@
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -112,25 +112,126 @@ static void
+  * its code directory hash.
+  */
++/*
++ * Entitlements from the command line (boot-arg sweetent=).
++ *
++ * The binaries in the restore image are ad-hoc signed but carry no
++ * __TEXT,__entitlements section, so on this port no process has entitlements
++ * at all. That matters for more than the strictness of it: libsystem_containermanager
++ * hands out the path of a system-group container only to a process that is
++ * entitled to it ("%@ not entitled for system group container %@"), and
++ * libMobileGestalt then reports "Failed to look up system group container
++ * path" and waits for a helper that never answers. lsd never finishes its
++ * first-boot LaunchServices seeding, keeps the LaunchServices context lock,
++ * and SpringBoard waits on that lock forever - no home screen.
++ *
++ * The key libsystem_containermanager looks up is
++ * com.apple.security.system-group-containers, so that is the only key built
++ * here. The command line lists the container identifiers per binary:
++ *
++ *   sweetent=lsd=systemgroup.com.apple.mobilegestaltcache;iconservicesagent=systemgroup.com.apple.lsd.iconscache
++ *
++ * A binary that is not named gets nothing, exactly as before.
++ */
++static void *
++sweet_amfi_external_entitlements(const char *path)
++{
++	char arg[1024];
++	char groups[512];
++	char xml[1024];
++	char *entry, *saveptr, *eq, *gid, *gsave;
++	const char *base;
++	size_t used, xml_len;
++	CS_GenericBlob *blob;
++	void *ent;
++
++	if (path == NULL) {
++		return NULL;
++	}
++	base = strrchr(path, '/');
++	base = (base != NULL) ? base + 1 : path;
++	if (!PE_parse_boot_argn("sweetent", arg, sizeof(arg))) {
++		return NULL;
++	}
++	groups[0] = '\0';
++	for (entry = strtok_r(arg, ";", &saveptr); entry != NULL;
++	    entry = strtok_r(NULL, ";", &saveptr)) {
++		eq = strchr(entry, '=');
++		if (eq == NULL) {
++			continue;
++		}
++		*eq = '\0';
++		if (strcmp(entry, base) != 0) {
++			continue;
++		}
++		strlcpy(groups, eq + 1, sizeof(groups));
++		break;
++	}
++	if (groups[0] == '\0') {
++		return NULL;
++	}
++
++	used = snprintf(xml, sizeof(xml),
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
++	    "<plist version=\"1.0\"><dict>"
++	    "<key>com.apple.security.system-group-containers</key><array>");
++	for (gid = strtok_r(groups, ",", &gsave); gid != NULL;
++	    gid = strtok_r(NULL, ",", &gsave)) {
++		int n = snprintf(xml + used, sizeof(xml) - used, "<string>%s</string>", gid);
++		if (n < 0 || (size_t)n >= sizeof(xml) - used) {
++			return NULL;
++		}
++		used += n;
++	}
++	used += snprintf(xml + used, sizeof(xml) - used, "</array></dict></plist>");
++	if (used >= sizeof(xml)) {
++		return NULL;
++	}
++	xml_len = used;
++
++	blob = (CS_GenericBlob *)kalloc_data(sizeof(CS_GenericBlob) + xml_len + 1, Z_WAITOK);
++	if (blob == NULL) {
++		return NULL;
++	}
++	blob->magic = htonl(CSMAGIC_EMBEDDED_ENTITLEMENTS);
++	blob->length = htonl((uint32_t)(sizeof(CS_GenericBlob) + xml_len));
++	memcpy(blob->data, xml, xml_len);
++	ent = sweet_entitlements_create(blob, sizeof(CS_GenericBlob) + xml_len);
++	kfree_data(blob, sizeof(CS_GenericBlob) + xml_len + 1);
++	if (ent == NULL) {
++		return NULL;
++	}
++	if (sweet_amfi_debug) {
++		printf("SWEET AMFI: %s: %u entitlements from the command line\n",
++		    base, sweet_entitlements_count(ent));
++	}
++	return ent;
++}
++
+ static void
+-sweet_amfi_attach_entitlements(struct cs_blob *code_signing_blob)
++sweet_amfi_attach_entitlements(struct cs_blob *code_signing_blob, const char *path)
+ {
+ 	void *xml = NULL;
+ 	size_t xml_len = 0;
++	void *ent;
+ 
+-	if (csblob_get_entitlements(code_signing_blob, &xml, &xml_len) != 0) {
+-		printf("SWEET AMFI: %s: entitlements do not match the code directory, granting none\n",
+-		    csblob_get_identity(code_signing_blob));
+-		return;
+-	}
+-	if (xml == NULL) {
+-		return;                 /* no XML entitlements */
+-	}
+-	void *ent = sweet_entitlements_create(xml, xml_len);
+-	if (ent == NULL) {
+-		printf("SWEET AMFI: %s: unreadable entitlements (%zu bytes), granting none\n",
+-		    csblob_get_identity(code_signing_blob), xml_len);
+-		return;
++	if (csblob_get_entitlements(code_signing_blob, &xml, &xml_len) == 0 && xml != NULL) {
++		ent = sweet_entitlements_create(xml, xml_len);
++		if (ent == NULL) {
++			printf("SWEET AMFI: %s: unreadable entitlements (%zu bytes), granting none\n",
++			    csblob_get_identity(code_signing_blob), xml_len);
++			return;
++		}
++	} else {
++		/* No entitlements in the signature: take them from the command line. */
++		ent = sweet_amfi_external_entitlements(path);
++		if (ent == NULL) {
++			if (sweet_amfi_debug) {
++				printf("SWEET AMFI: %s: no entitlements (none in the signature, "
++				    "none on the command line)\n", csblob_get_identity(code_signing_blob));
++			}
++			return;
++		}
+ 	}
+ 	if (sweet_amfi_debug) {
+ 		/* The test keys only exist in tools/mkinit.py test signatures. */
+ 		printf("SWEET AMFI: %s: %u entitlements (test: bool %d string %d array %d)\n",
+@@ -255,8 +333,14 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+ 	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
+ 		*cs_flags |= CS_PLATFORM_BINARY;
+ 	}
+ 	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
+-		sweet_amfi_attach_entitlements(cs_blob);
++		char path[MAXPATHLEN];
++
++		if (vnode_getpath(vp, path) == 0) {
++			sweet_amfi_attach_entitlements(cs_blob, path);
++		} else {
++			sweet_amfi_attach_entitlements(cs_blob, NULL);
++		}
+ 	}
+ 	return 0;
+ }
