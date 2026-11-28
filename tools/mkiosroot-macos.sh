@@ -37,7 +37,7 @@ detach_stale() {
 	# before the whole disk - otherwise hdiutil refuses the detach.
 	for dev in $(hdiutil info | awk -v p="$img" '
 		/^image-path/ { match_img = (index($0, p) > 0); next }
-		match_img && /^\/dev/ { print $1 }' | tac); do
+		match_img && /^\/dev/ { print $1 }' | awk '{ a[NR] = $0 } END { for (i = NR; i >= 1; i--) print a[i] }'); do
 		echo "detaching stale $dev"
 		diskutil unmount force "$dev" >/dev/null 2>&1 || true
 		hdiutil detach -force "$dev" >/dev/null 2>&1 || true
