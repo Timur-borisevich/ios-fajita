@@ -69,7 +69,9 @@ mount_img() {          # mount_img IMAGE NAME -> echoes the mount point
 	# private, bin, sbin, Library, ...).
 	local n
 	n=$(ls -A "$mp" 2>/dev/null | wc -l | tr -d ' ')
-	echo "mounted $img at $mp ($n entries)"
+	# The info line must go to stderr: the caller captures stdout and expects
+	# the mount point and nothing else.
+	echo "mounted $img at $mp ($n entries)" >&2
 	if [ ! -d "$mp/System" ] || [ ! -d "$mp/usr" ]; then
 		echo "ERROR: $mp is not an iOS root filesystem (no System/usr)" >&2
 		echo "       the APFS volume of $img is a different one;" >&2
