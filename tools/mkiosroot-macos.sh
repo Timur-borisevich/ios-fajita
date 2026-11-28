@@ -40,9 +40,14 @@ mount_img() {          # mount_img IMAGE NAME -> echoes the mount point
 os_mnt=$(mount_img "$os" os)
 sysos_mnt=$(mount_img "$sysos" sysos)
 appos_mnt=$(mount_img "$appos" appos)
-os_root="$os_mnt"; [[ -d "$os_mnt/root" ]] && os_root="$os_mnt/root"
-sysos_root="$sysos_mnt"; [[ -d "$sysos_mnt/root" ]] && sysos_root="$sysos_mnt/root"
-appos_root="$appos_mnt"; [[ -d "$appos_mnt/root" ]] && appos_root="$appos_mnt/root"
+# The "root" subdirectory only exists in the apfs-fuse layout; with the native
+# macOS driver the mount point itself is the volume root.
+os_root="$os_mnt"
+if [ -d "$os_mnt/root" ]; then os_root="$os_mnt/root"; fi
+sysos_root="$sysos_mnt"
+if [ -d "$sysos_mnt/root" ]; then sysos_root="$sysos_mnt/root"; fi
+appos_root="$appos_mnt"
+if [ -d "$appos_mnt/root" ]; then appos_root="$appos_mnt/root"; fi
 echo "os=$os_root sysos=$sysos_root appos=$appos_root"
 
 # --- the HFS+ volume -------------------------------------------------------
@@ -64,7 +69,7 @@ mounted=1
 touch "$work/root/.ownertest"
 chown 0:0 "$work/root/.ownertest" || { echo "the volume is mounted without ownership" >&2; exit 1; }
 rm -f "$work/root/.ownertest"
-cleanup_mount() { mount -t hfsplus "$dev" >/dev/null 2>&1 || true; }
+cleanup_mount() { umount "$work/root" >/dev/null 2>&1 || true; }
 trap 'cleanup_mount; cleanup' EXIT
 
 copy() {
