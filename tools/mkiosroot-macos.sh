@@ -59,13 +59,21 @@ devs+=("$dev")
 mkdir -p "$work/root"
 mount -t hfsplus -o owners "$dev" "$work/root"
 mounted=1
+# The ownership has to be honoured, otherwise every file would end up owned by
+# the mounting user and launchd would refuse to start its daemons.
+touch "$work/root/.ownertest"
+chown 0:0 "$work/root/.ownertest" || { echo "the volume is mounted without ownership" >&2; exit 1; }
+rm -f "$work/root/.ownertest"
 cleanup_mount() { mount -t hfsplus "$dev" >/dev/null 2>&1 || true; }
 trap 'cleanup_mount; cleanup' EXIT
 
 copy() {
 	echo "copying $1 -> ${2#$work/root}"
 	mkdir -p "$2"
-	rsync -aH --numeric-ids "$1/" "$2/"
+	# /dev holds device nodes, which HFS+ cannot store (and which XNU's devfs
+	# recreates at boot anyway) - the Linux build skips them the same way,
+	# because apfs-fuse does not expose them.
+	rsync -aH --numeric-ids --exclude='/dev/*' "$1/" "$2/"
 }
 copy "$os_root" "$work/root"
 copy "$sysos_root" "$work/root/private/preboot/Cryptexes/OS"
