@@ -10,6 +10,30 @@ prop = {char name[32], u32 size (bit31 = placeholder flag), value padded to 4}.
 import struct, subprocess, sys
 
 
+def lzfse_decode(payload):
+    """Decode a bvx2 (LZFSE) payload.
+
+    The lzfse command line tool only exists on Linux; on macOS it is built
+    from the reference sources (github.com/lzfse/lzfse) and looked up here.
+    """
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [os.environ.get('LZFSE', ''),
+                  os.path.join(here, 'lzfse'),
+                  os.path.join(os.path.dirname(here), 'tools', 'lzfse'),
+                  '/tmp/lzfse-src/build/bin/lzfse']
+    for exe in candidates:
+        if exe and os.path.exists(exe):
+            return subprocess.run([exe, '-decode'], input=payload,
+                                  capture_output=True, check=True).stdout
+    try:
+        return subprocess.run(['lzfse', '-decode'], input=payload,
+                              capture_output=True, check=True).stdout
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        raise SystemExit('no lzfse decoder found: build it from '
+                         'github.com/lzfse/lzfse and put the binary in tools/')
+
+
 def der(buf, off):
     """Return (tag, value_start, value_end) for the DER element at off."""
     tag = buf[off]
@@ -36,8 +60,7 @@ def im4p_payload(buf):
             'encrypted': any(t == 0x04 for t, _ in items[4:])}
     payload = items[3][1]
     if payload[:4] == b'bvx2':
-        payload = subprocess.run(['lzfse', '-decode'], input=payload,
-                                 capture_output=True, check=True).stdout
+        payload = lzfse_decode(payload)
     return payload, info
 
 

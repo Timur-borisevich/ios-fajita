@@ -1,0 +1,129 @@
+#!/bin/bash
+# Build the iOS root for the SWEET/dipper port on macOS.
+#
+#   sudo tools/mkiosroot-macos.sh OS.dmg SystemOS.dmg AppOS.dmg OUT.img [SIZE]
+#
+# Must run as root: the volume has to be mounted with the ownership honoured
+# (macOS mounts a disk image HFS+ volume "noowners" by default) and every file
+# has to keep the uid/gid of the iOS root (root:wheel, mobile:mobile, ...).
+#
+# The IPSW images are APFS; macOS reads them natively (hdiutil attach), so
+# no apfs-fuse is needed here - unlike the Linux tools/mkiosroot.sh.
+set -euo pipefail
+
+[[ $# -ge 4 ]] || { sed -n '2,12p' "$0"; exit 2; }
+[[ "$(id -u)" == 0 ]] || { echo "run this as root (sudo)" >&2; exit 1; }
+os=$(realpath "$1"); sysos=$(realpath "$2"); appos=$(realpath "$3"); out=$4 size=${5:-16G}
+[[ ! -e $out ]] || { echo "refusing to overwrite $out" >&2; exit 1; }
+here=$(cd "$(dirname "$0")" && pwd)
+
+work=$(mktemp -d /tmp/iosroot.XXXXXX)
+devs=()
+cleanup() {
+	for d in "${devs[@]:-}"; do
+		[ -n "$d" ] && hdiutil detach "$d" >/dev/null 2>&1 || true
+	done
+	rm -rf "$work"
+}
+trap cleanup EXIT
+
+# --- mount the three APFS images read-only -----------------------------------
+mount_img() {          # mount_img IMAGE NAME -> echoes the mount point
+	local img=$1 name=$2 mp="$work/$2"
+	mkdir -p "$mp"
+	hdiutil attach -readonly -nobrowse -mountpoint "$mp" "$img" >/dev/null
+	echo "$mp"
+}
+# The OS image is a UDIF with an APFS volume inside; the cryptexes are raw
+# APFS volumes. Both mount with hdiutil; the mount point is the volume root
+# (the "root" subdirectory only exists in the apfs-fuse layout).
+os_mnt=$(mount_img "$os" os)
+sysos_mnt=$(mount_img "$sysos" sysos)
+appos_mnt=$(mount_img "$appos" appos)
+os_root="$os_mnt"; [[ -d "$os_mnt/root" ]] && os_root="$os_mnt/root"
+sysos_root="$sysos_mnt"; [[ -d "$sysos_mnt/root" ]] && sysos_root="$sysos_mnt/root"
+appos_root="$appos_mnt"; [[ -d "$appos_mnt/root" ]] && appos_root="$appos_mnt/root"
+echo "os=$os_root sysos=$sysos_root appos=$appos_root"
+
+# --- the HFS+ volume -------------------------------------------------------
+truncate -s "$size" "$out"
+dev=$(hdiutil attach -nomount "$out" | head -1 | awk '{print $1}')
+devs+=("$dev")
+# -s: case sensitive (iOS has files that differ only in case), -J: journaled
+# (XNU replays the journal after a panic).
+newfs_hfs -v iOSRoot -s -J 512M "$dev"
+hdiutil detach "$dev" >/dev/null 2>&1
+dev=$(hdiutil attach -nomount "$out" | head -1 | awk '{print $1}')
+devs+=("$dev")
+# Mount with the ownership honoured (macOS defaults to noowners for images).
+mkdir -p "$work/root"
+mount -t hfsplus -o owners "$dev" "$work/root"
+mounted=1
+cleanup_mount() { mount -t hfsplus "$dev" >/dev/null 2>&1 || true; }
+trap 'cleanup_mount; cleanup' EXIT
+
+copy() {
+	echo "copying $1 -> ${2#$work/root}"
+	mkdir -p "$2"
+	rsync -aH --numeric-ids "$1/" "$2/"
+}
+copy "$os_root" "$work/root"
+copy "$sysos_root" "$work/root/private/preboot/Cryptexes/OS"
+copy "$appos_root" "$work/root/private/preboot/Cryptexes/App"
+
+# Shared cache where dyld looks at ignition level 1: hard links, no extra space.
+dsc=private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld
+mkdir -p "$work/root/System/Library/Caches/com.apple.dyld"
+for f in "$work/root/$dsc"/*; do
+	[ -e "$f" ] || continue
+	ln -f "$f" "$work/root/System/Library/Caches/com.apple.dyld/${f##*/}"
+done
+
+# dyld does not search the cryptexes at ignition level 1: hard-link every
+# cryptex file that has no counterpart in the OS root.
+for c in OS App; do
+	(cd "$work/root/private/preboot/Cryptexes/$c" && find . ! -type d ! -path './System/Library/Caches/com.apple.dyld/*') |
+	while IFS= read -r f; do
+		f=${f#./}
+		if [ ! -e "$work/root/$f" ] && [ ! -L "$work/root/$f" ]; then
+			mkdir -p "$work/root/$(dirname "$f")"
+			src="$work/root/private/preboot/Cryptexes/$c/$f"
+			if [ -L "$src" ]; then cp -P "$src" "$work/root/$f"; else ln "$src" "$work/root/$f"; fi
+		fi
+	done
+done
+
+# --- the SWEET bring-up tweaks ----------------------------------------------
+python3 "$here/sweet-root-tweaks.py" "$work/root"
+
+# --- logd / keybag fixups (same as the Linux script) ------------------------
+db="$work/root/private/var/db"
+mkdir -p "$db/diagnostics" "$db/uuidtext" "$db/diagnostics/timesync"
+chown 272:272 "$db/diagnostics" "$db/uuidtext" "$db/diagnostics/timesync"
+chmod 0751 "$db/diagnostics"
+chmod 0755 "$db/uuidtext" "$db/diagnostics/timesync"
+for d in diagnostics uuidtext diagnostics/timesync; do
+	touch "$db/$d/.migrated"
+	chown 272:272 "$db/$d/.migrated"
+	chmod 0644 "$db/$d/.migrated"
+done
+mkdir -p "$work/root/private/var/keybags"
+chown 0:0 "$work/root/private/var/keybags"
+chmod 0700 "$work/root/private/var/keybags"
+printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+	'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+	'<plist version="1.0"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>' |
+	tee "$work/root/private/var/keybags/systembag.kb" >/dev/null
+chown 0:0 "$work/root/private/var/keybags/systembag.kb"
+chmod 0600 "$work/root/private/var/keybags/systembag.kb"
+
+df -h "$work/root"
+echo "unmounting..."
+umount "$work/root"
+mounted=0
+hdiutil detach "$dev" >/dev/null 2>&1
+
+# --- Android sparse for fastboot --------------------------------------------
+python3 "$here/sparse_tool.py" r2s "$out" "$out.simg"
+ls -la "$out" "$out.simg"
+echo "done: $out (raw) and $out.simg (sparse)"
