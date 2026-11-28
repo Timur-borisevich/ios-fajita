@@ -33,12 +33,26 @@ trap cleanup EXIT
 # our image paths first.
 detach_stale() {
 	local img=$1 dev
+	# The volume slice has to go before its container, and the container
+	# before the whole disk - otherwise hdiutil refuses the detach.
 	for dev in $(hdiutil info | awk -v p="$img" '
-		/^image-path/ { match_img = (index($0, p) > 0) }
-		match_img && /^\/dev/ { print $1 }'); do
+		/^image-path/ { match_img = (index($0, p) > 0); next }
+		match_img && /^\/dev/ { print $1 }' | tac); do
 		echo "detaching stale $dev"
+		diskutil unmount force "$dev" >/dev/null 2>&1 || true
 		hdiutil detach -force "$dev" >/dev/null 2>&1 || true
 	done
+	# Whatever is left of this image must not block the attach.
+	if hdiutil info | awk -v p="$img" '
+		/^image-path/ { match_img = (index($0, p) > 0); next }
+		match_img && /^\/dev/ { found = 1 } END { exit found ? 0 : 1 }'; then
+		echo "ERROR: $img is still attached:" >&2
+		hdiutil info | awk -v p="$img" '
+			/^image-path/ { match_img = (index($0, p) > 0); next }
+			match_img && /^\/dev/ { print "  " $0 }' >&2
+		echo "  detach it by hand: sudo hdiutil detach -force <device>" >&2
+		exit 1
+	fi
 }
 
 mount_img() {          # mount_img IMAGE NAME -> echoes the mount point
