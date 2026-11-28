@@ -32,16 +32,20 @@ index 06b7fea..f1b83d2 100644
  	}
  }
  #define RH_TCS_SIZE     0x3000u
-@@ -354,6 +359,27 @@ rh_send(uint32_t address, unsigned mv)
+@@ -354,6 +359,31 @@ rh_send(uint32_t address, unsigned mv)
  	return 0;
  }
  
 +/*
-+ * Board hint for a client that lives on another apps RSC: the Mi 8 (dipper)
-+ * has its apps RSC at 0x179c0000, not sweet's 0x18220000 or fajita's
-+ * 0x179e0000, and a TCS write at the wrong base hangs the bus and freezes
-+ * the SoC. The boot args (rpmhrsc=, rpmhtcs=) still win over the hint, and a
-+ * hint never overrides a mapping that is already in use.
++ * Board hint for a client that lives on another apps RSC: sweet (SM7150) has
++ * its apps RSC at 0x18220000, the SDM845 boards (fajita, dipper) at 0x179e0000
++ * with the TCS at 0x179e0d00, and a TCS write at the wrong base hangs the bus
++ * and freezes the SoC. The 0x179c0000 of the device tree is the *node* of the
++ * apps RSC, not the driver region: mainline sdm845.dtsi gives that node the
++ * three drivers drv-0/1/2 at +0, +0x10000 and +0x20000 and asks for drv-id 2,
++ * so the apps processor's TCS is the one at 0x179e0000 + 0xd00. The boot args
++ * (rpmhrsc=, rpmhtcs=) still win over the hint, and a hint never overrides a
++ * mapping that is already in use.
 + */
 +int
 +sweet_rpmh_vreg_enable_at(const char *res, unsigned mv, uint32_t rsc_pa,

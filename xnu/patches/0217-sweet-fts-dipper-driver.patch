@@ -1,37 +1,65 @@
 diff --git a/bsd/dev/sweet_fts.c b/bsd/dev/sweet_fts.c
 new file mode 100644
-index 0000000..b8d0c4a
+index 0000000..ec7491f
 --- /dev/null
 +++ b/bsd/dev/sweet_fts.c
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,1024 @@
 +/*
 + * ST FTS (FingerTipS) touch controller for the Xiaomi Mi 8 (dipper, SDM845).
 + *
-+ * Hardware, from the Mi 8 downstream device tree
-+ * (boards/dipper/dipper.dtb, /soc/i2c@a98000/fts@49):
++ * Hardware (the Mi 8 device tree, boards/dipper/dipper.dtb, /soc/i2c@a98000/fts@49):
 + *
-+ *   compatible        "st,fts"
-+ *   reg               0x49                      (I2C address)
-+ *   i2c@a98000        QUPv3 serial engine 14     (pinctrl group
-+ *                      qupv3_se14_i2c_pins: gpio33/gpio34, function qup14)
-+ *   fts,irq-gpio      <&tlmm 31 0x2008>         (level low, active low)
-+ *   fts,reset-gpio    <&tlmm 32 0x20>
-+ *   fts,key-num       2
-+ *   fts,key-codes     0x9e 0x8b                 (KEY_HOMEPAGE, KEY_MENU)
-+ *   fts,default-fw-name "st_fts_e1.ftb"          (not loaded here)
-+ *   avdd-supply       PM8998 ldoa28, 3.3 V       (regulator-boot-on)
-+ *   vdd-supply        disp_vddio_vreg           (shared with the panel)
++ *   compatible         "st,fts"                   (FTS521, ST's FTM5 firmware)
++ *   reg                0x49                       (7-bit I2C address)
++ *   i2c@a98000         QUPv3 serial engine 14     (qupv3_se14_i2c_pins: gpio33/34, qup14)
++ *   fts,irq-gpio       <&tlmm 31 0x2008>          (level low, active low, pull-up, 16 mA)
++ *   fts,reset-gpio     <&tlmm 32 0x20>            (active low)
++ *   fts,key-num        2
++ *   fts,key-codes      0x9e 0x8b                  (home, menu; the stock driver has PHONE_KEY off)
++ *   fts,default-fw-name "st_fts_e1.ftb"           (the boot loader loads it; we do not)
++ *   avdd-supply        PM8998 ldoa28, 3.3 V        (RPMh, the apps processor's DRV 2)
++ *   vdd-supply         disp_vddio_vreg 1.8 V      (GPIO 23, enable high, 4 ms startup delay)
 + *
-+ * The controller speaks the ST FingerTipS protocol: an event FIFO read with
-+ * the 0x85 command, eight-byte events, the coordinates packed into
-+ * event[2..4] and the key bitmap in event[2] of a 0x0e event. That is the
-+ * layout of the Android drivers/input/touchscreen/fts driver the Mi 8 ships
-+ * with (X_AXIS_MAX 1080, Y_AXIS_MAX 2160).
++ * Clocks (GCC at 0x100000). The vote register 0x5200c takes bit 20 (QUPv3 wrapper 1
++ * master AHB), bit 21 (wrapper 1 slave AHB) and bit 28 (wrapper 1 engine 6 = SE14);
++ * the engine's branch is 0x18734 (CBCR) with its root clock at 0x18738 (RCG). The
++ * fajita SE12 in the same wrapper votes the same bits 20/21 with bit 26, so the
++ * pair is confirmed on hardware; the SE9 interpolation that the first version of
++ * this driver used (bits 18/19) belonged to another wrapper and left the bus
++ * unclocked.
 + *
-+ * The GENI transport (QUPv3 FIFO engine) and the TLMM helper come from
-+ * sweet_touch.c, which owns them; this driver only adds the ST protocol on
-+ * top. Off by default: boot-arg sweetsfts=1. fajita (RMI4, sweetts=1) keeps
-+ * working unchanged.
++ * The protocol is FTM5, not FTM4. The stock Mi 8 kernel drives this chip with
++ * CONFIG_TOUCHSCREEN_ST_FTS_V521 (drivers/input/touchscreen/fts_521), whose I2C
++ * variant uses FIFO_CMD_READONE 0x86, FLASH_CMD_READ_REGISTER 0xfa and
++ * FTS_CMD_FRAMEBUFFER_R 0xa6, with no dummy byte before what is read. The event
++ * is eight bytes: byte 0 the event id, byte 1 [7:4] the finger and [3:0] the
++ * touch type, and the coordinates x = ((event[3] & 0x0f) << 8) | event[2] and
++ * y = (event[4] << 4) | ((event[3] & 0xf0) >> 4). The panel space is 1079x2247
++ * (X_AXIS_MAX/Y_AXIS_MAX of the stock driver).
++ *
++ * The bus is driven by hand on gpio33/34. The boot firmware leaves the serial
++ * engine's FIFO interface switched off (GENI_IF_DISABLE_RO = 1 at 0x64), so
++ * words written to its TX FIFO vanish and only address-only commands work; the
++ * QUPv3 engine is therefore useless for this controller even though it is
++ * clocked and reachable. The bit-banged bus is open drain (low = drive, high =
++ * let go; the board has the pull-ups) and the chip stretches the clock for tens
++ * of milliseconds, which the reader waits for.
++ *
++ * Rules that keep the kernel alive (the first version of this driver broke two
++ * of them):
++ *
++ *   1. Nothing at 0xa98000 is read or written before the engine's clocks and
++ *      the chip's supplies are on: an unclocked access to the QUP is a bus
++ *      fault and an immediate panic. The order is clocks, then the supplies,
++ *      then the reset, then the first I2C access; the SE is only touched after
++ *      the clock branches have been read back as "on".
++ *   2. Every transfer is bounded. A slave that does not answer must not hang
++ *      the thread, and the engine path cancels and aborts its command.
++ *   3. A failed probe is a log line and a sleep, never a panic and never the
++ *      end of the world: the driver keeps running and retries.
++ *
++ * Off by default: boot-arg sweetsfts=1. fajita (RMI4, sweetts=1) keeps working
++ * unchanged.
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <sys/param.h>
@@ -46,11 +74,9 @@ index 0000000..b8d0c4a
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +/* Mach MIG declaration is not included by BSD's exported thread.h. */
 +extern kern_return_t thread_terminate(thread_t);
-+extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
 +extern int sweet_rpmh_vreg_enable_at(const char *res, unsigned mv,
 +    uint32_t rsc_pa, uint32_t tcs_pa);
 +extern void sweet_hid_touch(int finger, int down, int x, int y);
-+extern void sweet_hid_key(int key, int down);
 +/* GENI SE transport and the TLMM helper, owned by sweet_touch.c. */
 +extern int sweet_geni_xfer(vm_offset_t se, uint8_t addr, const uint8_t *tx,
 +    unsigned nt, uint8_t *rx, unsigned nr, bool stretch);
@@ -61,77 +87,91 @@ index 0000000..b8d0c4a
 +
 +/* Board constants, all taken from the Mi 8 device tree. */
 +#define FTS_SE_PA        0x0a98000u   /* /soc/i2c@a98000, QUPv3 SE14 */
++#define FTS_SE_SIZE      0x4000u
 +#define FTS_I2C_ADDR     0x49u        /* fts@49 */
 +#define FTS_GCC_PA       0x00100000u  /* GCC */
-+#define FTS_TLMM_NORTH   0x03900000u  /* pinctrl-sdm845 NORTH tile */
++#define FTS_TLMM_NORTH   0x03900000u  /* pinctrl NORTH tile: gpio 31..34 */
++#define FTS_TLMM_SOUTH   0x03d00000u  /* pinctrl SOUTH tile: gpio 23 */
 +#define FTS_GPIO_IRQ     31u          /* fts,irq-gpio */
 +#define FTS_GPIO_RESET   32u          /* fts,reset-gpio */
 +#define FTS_GPIO_SDA     33u          /* qupv3_se14_i2c_pins */
 +#define FTS_GPIO_SCL     34u
++#define FTS_GPIO_VDDIO   23u          /* disp_vddio_vreg enable (south tile) */
 +#define FTS_MUX_QUP14    2u           /* {gpio, qup11, qup14} on these pins */
 +#define FTS_GPIO_IO(n)   ((uint32_t)(n) * 0x1000u + 4u)
 +
-+/* Panel and raw coordinate spaces. */
-+#define FTS_PANEL_X      1080
-+#define FTS_PANEL_Y      2248
-+#define FTS_RAW_X        1080         /* the Android driver reports 1080x2160 */
-+#define FTS_RAW_Y        2160
++/* GCC: the QUPv3 wrapper 1 votes and the SE14 branch. */
++#define FTS_GCC_VOTE      0x5200cu
++#define FTS_GCC_VOTE_M    (1u << 20)  /* wrapper 1 master AHB */
++#define FTS_GCC_VOTE_S    (1u << 21)  /* wrapper 1 slave AHB */
++#define FTS_GCC_VOTE_SE   (1u << 28)  /* wrapper 1 engine 6 = SE14 */
++#define FTS_GCC_M_AHB_HALT 0x1800cu
++#define FTS_GCC_S_AHB_HALT 0x18010u
++#define FTS_GCC_SE_HALT    0x18734u   /* SE14 CBCR */
++#define FTS_GCC_SE_RCG     0x18738u   /* SE14 root clock gate */
++#define FTS_GCC_CBCR_OFF   (1u << 31) /* the branch is off */
 +
-+/* GCC: the QUPv3 serial engine branch votes live in one register. */
-+#define FTS_GCC_VOTE     0x5200cu
-+#define FTS_GCC_CBCR     0x18734u     /* SE14 CBCR: bit31 = CLK_OFF */
-+#define FTS_GCC_RCG      0x18738u     /* SE14 root clock gate */
-+#define FTS_VOTE_BIT     28u          /* SE index + 14, see fts_clocks() */
-+#define FTS_VOTE_WRAP    (0x3u << 18) /* the QUPv3 wrapper AHB bits of the SE9 recipe */
++/* The RPMh: the apps processor's driver region is DRV 2 (mainline sdm845.dtsi
++ * has the apps_rsc node at 0x179c0000 with drv-0/1/2 at +0, +0x10000 and
++ * +0x20000 and qcom,drv-id = <2>), and the TCS of a DRV sits at +0xd00. The
++ * fajita log shows this pair voting ldoa28 for real. */
++#define FTS_RSC_PA       0x179e0000u
++#define FTS_TCS_PA       0x179e0d00u
++#define FTS_AVDD_MV      3300         /* pm8998 ldoa28: 0x325aa0 uV */
 +
-+/* The Mi 8 apps RPMh RSC and its TCS (DT: rsc@179c0000, tcs-offset 0xd00). */
-+#define FTS_RSC_PA       0x179c0000u
-+#define FTS_TCS_PA       0x179c0d00u
-+#define FTS_AVDD_MV      3300         /* pm8998_l28: 0x325aa0 uV */
++/* The FTM5 commands of the stock I2C driver. */
++#define FTS_CMD_READ_EVENT  0x86u     /* FIFO_CMD_READONE: one event of 8 bytes */
++#define FTS_CMD_HW_REG_R    0xfau     /* FLASH_CMD_READ_REGISTER + 4 address bytes */
++#define FTS_CMD_FRAMEBUFFER 0xa6u     /* FTS_CMD_FRAMEBUFFER_R + 2 address bytes */
++#define FTS_CMD_SCAN_MODE   0xa0u     /* mode, settings */
++#define FTS_SCAN_ACTIVE     0x00u
++#define FTS_SCAN_SETTINGS   0x01u
 +
-+/* ST FingerTipS protocol. */
-+#define FTS_CMD_SENSE_ON     0x93u
-+#define FTS_CMD_KEY_ON       0x9bu
-+#define FTS_CMD_HW_REG_R     0xb6u
-+#define FTS_CMD_HW_REG_W     0xb6u
-+#define FTS_IER_ADDR         0x002cu
-+#define FTS_IER_ENABLE       0x41u
-+#define FTS_FIFO_READONE     0x85u
-+#define FTS_CHIP_ID_ADDR     0x0004u
-+#define FTS_EVENT_SIZE       8u
-+#define FTS_FIFO_DEPTH       64u
++/* The FTM5 event ids. */
++#define FTS_EV_NONE         0x00u
++#define FTS_EV_CTRL_READY   0x03u
++#define FTS_EV_ENTER        0x13u
++#define FTS_EV_MOTION       0x23u
++#define FTS_EV_LEAVE        0x33u
++#define FTS_EV_STATUS       0x43u
++#define FTS_EV_USER         0x53u
++#define FTS_EV_ERROR        0xf3u
++#define FTS_EV_TYPE_ECHO    0x01u     /* a status event that echoes a command */
++#define FTS_EV_TYPE_KEY     0x00u     /* a user report with the key bitmap */
 +
-+#define FTS_EV_NO_EVENT      0x00u
-+#define FTS_EV_ENTER         0x03u
-+#define FTS_EV_LEAVE         0x04u
-+#define FTS_EV_MOTION        0x05u
-+#define FTS_EV_KEY           0x0eu
-+#define FTS_EV_CONTROL_READY 0x10u
++#define FTS_EVENT_SIZE      8u
++#define FTS_MAX_TOUCH       10u
++#define FTS_TOUCH_HOVER     5u        /* the touch type of a hovering finger */
 +
-+#define FTS_MAX_TOUCH        10u
-+#define FTS_KEY_NUM          2u
-+#define FTS_KEY_MASK         ((1u << FTS_KEY_NUM) - 1u)
++/* The legacy FTM4 protocol (the SPI-era commands 0x85/0xb6/0x93). The Mi 8
++ * runs FTM5, but the boot argument sweetsfts_proto=ftm4 selects it. */
++#define FTS4_CMD_READ_EVENT 0x85u
++#define FTS4_EV_DOWN        0x03u
++#define FTS4_EV_UP          0x04u
++#define FTS4_EV_MOVE        0x05u
 +
-+/* The two keys the chip reports; both are the capacitive home/menu bar. */
-+#define FTS_KEY_HID          3           /* kHIDUsage_Csmr_Menu in SweetHID.cpp */
-+
-+/* Chip ids the ST drivers know (DCHIP_ID_0/1 of the two generations). */
-+#define FTS_CHIP_ID_A0       0x36u
-+#define FTS_CHIP_ID_A1       0x70u
-+#define FTS_CHIP_ID_B0       0x39u
-+#define FTS_CHIP_ID_B1       0x6cu
++/* The chip's coordinate space and the space the HID service expects. The stock
++ * driver reports 1079x2247; the HID service divides by 1080 and 2400, so the
++ * vertical axis is scaled up to its own space to land on the 2248 pixel panel. */
++#define FTS_RAW_X           1079
++#define FTS_RAW_Y           2247
++#define FTS_HID_X           1080
++#define FTS_HID_Y           2400
 +
 +static struct {
-+	vm_offset_t se, gcc, gpio;
++	vm_offset_t se, gcc, gpio_n, gpio_s;
 +	bool started, dead;
-+	uint32_t contacts;                   /* contacts reported by the chip */
-+	uint32_t active;                     /* contacts already sent to the HID */
-+	uint32_t keys;                       /* key bitmap */
++	bool geni;                   /* the QUPv3 engine instead of the bit-bang */
++	bool want_geni;              /* the boot argument asks for the engine */
++	bool ftm4;                   /* the legacy protocol */
++	uint32_t contacts;           /* contacts the chip reports */
++	uint32_t active;             /* contacts the HID service already knows */
++	uint32_t keys;               /* the key bitmap */
 +	int x[FTS_MAX_TOUCH], y[FTS_MAX_TOUCH];
-+	int xraw, yraw;                      /* raw coordinate range */
-+	int max_x, max_y;                    /* observed raw maxima */
-+	uint32_t gcc_mask;
-+	uint32_t gcc_cbcr, gcc_rcg;
++	int raw_x, raw_y;            /* the chip's coordinate space */
++	int hid_x, hid_y;            /* the HID service's coordinate space */
++	uint32_t orient;             /* 1 mirror x, 2 mirror y, 4 swap */
++	uint32_t events, errors, reads;
 +} fs;
 +static int fts_sleep_chan;
 +
@@ -151,123 +191,537 @@ index 0000000..b8d0c4a
 +	__asm__ volatile("dsb osh" ::: "memory");
 +}
 +
++/* A sleep that yields the CPU; the kernel has no cpu_idle_latency here, so a
++ * short delay_for_interval() would cost a thread switch per microsecond. */
 +static void
-+fts_wait(unsigned ms)
++fts_sleep_ms(unsigned ms)
 +{
 +	uint64_t deadline;
++
 +	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 +	(void)assert_wait_deadline(&fts_sleep_chan, THREAD_UNINT, deadline);
 +	thread_block(THREAD_CONTINUE_NULL);
 +}
 +
++/* A busy wait, for the microseconds the I2C bus needs. */
++static void
++fts_spin_us(unsigned us)
++{
++	uint64_t ticks, deadline;
++
++	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &ticks);
++	deadline = mach_absolute_time() + ticks;
++	while (mach_absolute_time() < deadline) {
++	}
++}
++
++/* The level of a north-tile pin: bit 0 of its IO register. */
++static uint32_t
++fts_pin_level(unsigned pin)
++{
++	return fts_rd(fs.gpio_n, FTS_GPIO_IO(pin)) & 1u;
++}
++
++/* ---- the clock controller ---------------------------------------------------------------------- */
++
 +static bool
-+fts_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
++fts_branch_on(const char *name, uint32_t halt_reg)
 +{
-+	for (unsigned i = 0; i < 5000; ++i) {
-+		if (!(fts_rd(base, off) & mask)) {
-+			return true;
-+		}
-+		delay(1);
-+	}
-+	return false;
-+}
++	uint32_t v = fts_rd(fs.gcc, halt_reg);
 +
-+/* One I2C write (a command byte) and one write-then-read (a register read). */
-+static int
-+fts_write(const uint8_t *tx, unsigned nt)
-+{
-+	return sweet_geni_xfer(fs.se, FTS_I2C_ADDR, tx, nt, NULL, 0, false);
-+}
-+
-+static int
-+fts_read_cmd(const uint8_t *tx, unsigned nt, uint8_t *rx, unsigned nr)
-+{
-+	int err = sweet_geni_xfer(fs.se, FTS_I2C_ADDR, tx, nt, NULL, 0, true);
-+	if (err) {
-+		return err;
-+	}
-+	return sweet_geni_xfer(fs.se, FTS_I2C_ADDR, NULL, 0, rx, nr, false);
++	printf("SWEET FTS: clock %-24s %#07x = %#010x: %s\n", name, halt_reg, v,
++	    (v & FTS_GCC_CBCR_OFF) ? "OFF" : "on");
++	return !(v & FTS_GCC_CBCR_OFF);
 +}
 +
 +/*
-+ * The QUPv3 serial engine clock. GCC 0x5200c holds the SE branch votes. Two
-+ * points are measured on this SoC: the SE at 0xa84000 (sweet, SE9) uses bit
-+ * 23 and the SE at 0xa90000 (fajita, SE12) uses bit 26, so the vote bit of an
-+ * SE is its index + 14 - the Mi 8 touch sits on SE14 (0xa98000), bit 28. The
-+ * CBCR/RCG pair is interpolated the same way (0x18144/0x18148 for SE9,
-+ * 0x184d4/0x184d8 for SE12), which is the part most likely to need a
-+ * correction from a device dump; sweetsfts_norc=1 skips it.
++ * The engine's clock: the crystal, undivided (what the fajita SE12 does), and
++ * the votes of the QUPv3 wrapper 1 and of SE14 itself. The branches are read
++ * back: if they stay off the engine is never touched, because an access to an
++ * unclocked QUP hangs the bus.
 + */
 +static bool
 +fts_clocks(void)
 +{
-+	uint32_t before = fts_rd(fs.gcc, FTS_GCC_VOTE);
-+	fts_wr(fs.gcc, FTS_GCC_VOTE, before | fs.gcc_mask);
++	uint32_t before, cfg;
++	bool ok = false;
++
++	before = fts_rd(fs.gcc, FTS_GCC_VOTE);
++	fts_wr(fs.gcc, FTS_GCC_VOTE, before | FTS_GCC_VOTE_M | FTS_GCC_VOTE_S |
++	    FTS_GCC_VOTE_SE);
 +	printf("SWEET FTS: gcc vote %#x -> %#x (mask %#x)\n", before,
-+	    fts_rd(fs.gcc, FTS_GCC_VOTE), fs.gcc_mask);
++	    fts_rd(fs.gcc, FTS_GCC_VOTE),
++	    FTS_GCC_VOTE_M | FTS_GCC_VOTE_S | FTS_GCC_VOTE_SE);
 +
-+	uint32_t cfg = fts_rd(fs.gcc, fs.gcc_rcg + 4u);
-+	cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;   /* XO parent, divide by 1 */
-+	fts_wr(fs.gcc, fs.gcc_rcg + 4u, cfg);
-+	fts_wr(fs.gcc, fs.gcc_rcg, fts_rd(fs.gcc, fs.gcc_rcg) | 0x3u);
-+	if (!fts_wait_clear(fs.gcc, fs.gcc_rcg, 1u)) {
-+		printf("SWEET FTS: RCG update timeout\n");
++	cfg = fts_rd(fs.gcc, FTS_GCC_SE_RCG + 4u);
++	cfg = (cfg & ~0x371fu) | 1u;                 /* XO parent, divide by 1 */
++	fts_wr(fs.gcc, FTS_GCC_SE_RCG + 4u, cfg);
++	fts_wr(fs.gcc, FTS_GCC_SE_RCG, fts_rd(fs.gcc, FTS_GCC_SE_RCG) | 1u);
++	for (unsigned i = 0; i < 200u && (fts_rd(fs.gcc, FTS_GCC_SE_RCG) & 1u); i++) {
++		fts_sleep_ms(1);
++	}
++	if (fts_rd(fs.gcc, FTS_GCC_SE_RCG) & 1u) {
++		printf("SWEET FTS: the clock source does not take its configuration; stopping\n");
 +		return false;
 +	}
-+	printf("SWEET FTS: gcc cbcr=%#x rcg=%#x\n",
-+	    fts_rd(fs.gcc, fs.gcc_cbcr), fts_rd(fs.gcc, fs.gcc_rcg));
++
++	for (unsigned i = 0; i < 200u; i++) {
++		if (!(fts_rd(fs.gcc, FTS_GCC_M_AHB_HALT) & FTS_GCC_CBCR_OFF) &&
++		    !(fts_rd(fs.gcc, FTS_GCC_S_AHB_HALT) & FTS_GCC_CBCR_OFF) &&
++		    !(fts_rd(fs.gcc, FTS_GCC_SE_HALT) & FTS_GCC_CBCR_OFF)) {
++			ok = true;
++			break;
++		}
++		fts_sleep_ms(1);
++	}
++	fts_branch_on("QUPv3 wrapper 1 m-ahb", FTS_GCC_M_AHB_HALT);
++	fts_branch_on("QUPv3 wrapper 1 s-ahb", FTS_GCC_S_AHB_HALT);
++	fts_branch_on("QUPv3 wrapper 1 SE14", FTS_GCC_SE_HALT);
++	if (!ok) {
++		printf("SWEET FTS: the engine's clocks stay off; the engine is not touched\n");
++		return false;
++	}
 +	return true;
 +}
 +
-+/* Reset the controller: the chip needs a low pulse on fts,reset-gpio. */
++/* ---- the supplies ------------------------------------------------------------------------------ */
++
++/*
++ * The I/O supply switch (gpio 23 in the south tile, enable high, 4 ms startup
++ * delay), the interrupt pin as an input with a pull-up, and the reset line
++ * held low while the analog rail comes up.
++ */
 +static void
-+fts_reset(void)
++fts_power(void)
 +{
-+	sweet_gpio_at(fs.gpio, FTS_GPIO_RESET, 0, 3, 7, true, false);
-+	fts_wait(10);
-+	sweet_gpio_at(fs.gpio, FTS_GPIO_RESET, 0, 3, 7, true, true);
-+	fts_wait(300);
++	sweet_gpio_at(fs.gpio_s, FTS_GPIO_VDDIO, 0, 3, 0, true, true);
++	fts_sleep_ms(5);
++	sweet_gpio_at(fs.gpio_n, FTS_GPIO_IRQ, 0, 3, 7, false, false);
++	sweet_gpio_at(fs.gpio_n, FTS_GPIO_RESET, 0, 3, 7, true, false);
++	printf("SWEET FTS: gpio23 vddio high, gpio31 irq input, gpio32 reset low\n");
 +}
 +
-+/* Chip id over the hardware-register read command (0xb6 + 16-bit address). */
-+static bool
-+fts_chip_id(void)
++/* The analog rail. The vote is best effort: the regulators are boot-on, so the
++ * chip can answer even when the request fails, and a failed request must not
++ * stop the driver. */
++static void
++fts_rail(void)
 +{
-+	const uint8_t cmd[3] = {FTS_CMD_HW_REG_R, 0x00, FTS_CHIP_ID_ADDR};
-+	uint8_t id[2] = {0, 0};
-+	int err = fts_read_cmd(cmd, sizeof(cmd), id, sizeof(id));
-+	bool known = !err && ((id[0] == FTS_CHIP_ID_A0 && id[1] == FTS_CHIP_ID_A1) ||
-+	    (id[1] == FTS_CHIP_ID_A0 && id[0] == FTS_CHIP_ID_A1) ||
-+	    (id[0] == FTS_CHIP_ID_B0 && id[1] == FTS_CHIP_ID_B1) ||
-+	    (id[1] == FTS_CHIP_ID_B0 && id[0] == FTS_CHIP_ID_B1));
-+	printf("SWEET FTS: chip id read err=%d id=%02x:%02x known=%d\n",
-+	    err, id[0], id[1], known);
-+	if (err) {
-+		printf("SWEET FTS: the controller did not answer; stopping\n");
-+		return false;
++	int perr = sweet_rpmh_vreg_enable_at("ldoa28", FTS_AVDD_MV,
++	    FTS_RSC_PA, FTS_TCS_PA);
++
++	printf("SWEET FTS: ldoa28 vote -> %d (rsc %#x tcs %#x)\n", perr,
++	    FTS_RSC_PA, FTS_TCS_PA);
++	if (perr) {
++		printf("SWEET FTS: no avdd vote; the rail is boot-on, continuing\n");
 +	}
-+	if (!known) {
-+		printf("SWEET FTS: unknown chip id, continuing anyway\n");
-+	}
-+	return true;
 +}
 +
-+static int
-+fts_scale(int raw, int raw_max, int out_max)
++/* ---- I2C by hand on the two pins ---------------------------------------------------------------- */
++
++static uint32_t bb_half_us = 5;    /* a half clock period: 100 kHz */
++static bool bb_failed;
++static const char *bb_where = "idle";
++
++static void
++bb_sda_release(void)
 +{
-+	int64_t v = ((int64_t)raw * out_max) / raw_max;
-+	if (v < 0) {
-+		v = 0;
-+	}
-+	if (v > out_max - 1) {
-+		v = out_max - 1;
-+	}
-+	return (int)v;
++	sweet_gpio_at(fs.gpio_n, FTS_GPIO_SDA, 0, 0, 0, false, false);
++}
++
++static void
++bb_sda_low(void)
++{
++	sweet_gpio_at(fs.gpio_n, FTS_GPIO_SDA, 0, 0, 0, true, false);
++}
++
++static void
++bb_scl_release(void)
++{
++	sweet_gpio_at(fs.gpio_n, FTS_GPIO_SCL, 0, 0, 0, false, false);
++}
++
++static void
++bb_scl_low(void)
++{
++	sweet_gpio_at(fs.gpio_n, FTS_GPIO_SCL, 0, 0, 0, true, false);
 +}
 +
 +/*
-+ * Same contact bookkeeping as the other touch drivers: fs.active holds what
-+ * the HID service already knows, the argument is the new set.
++ * Let go of the clock and wait for the chip to let go as well: this chip
++ * stretches the clock for tens of milliseconds. The wait is bounded; a chip
++ * that holds the line is reported and the bus is recovered.
++ */
++static bool
++bb_scl_high(void)
++{
++	bb_scl_release();
++	for (unsigned i = 0; i < 200u; i++) {
++		if (fts_pin_level(FTS_GPIO_SCL)) {
++			return true;
++		}
++		fts_spin_us(1);
++	}
++	for (unsigned i = 0; i < 100u; i++) {
++		if (fts_pin_level(FTS_GPIO_SCL)) {
++			return true;
++		}
++		fts_sleep_ms(1);
++	}
++	if (!bb_failed) {
++		printf("SWEET FTS: SCL stays low for 100 ms (during %s)\n", bb_where);
++	}
++	bb_failed = true;
++	return false;
++}
++
++static void
++bb_start(void)
++{
++	bb_where = "a start";
++	bb_sda_release();
++	if (!bb_scl_high()) {
++		return;
++	}
++	fts_spin_us(bb_half_us);
++	bb_sda_low();
++	fts_spin_us(bb_half_us);
++	bb_scl_low();
++}
++
++static void
++bb_stop(void)
++{
++	bb_where = "a stop";
++	bb_sda_low();
++	fts_spin_us(bb_half_us);
++	if (!bb_scl_high()) {
++		return;
++	}
++	fts_spin_us(bb_half_us);
++	bb_sda_release();
++	fts_spin_us(bb_half_us);
++}
++
++/* Writes a byte and reads the acknowledge: the chip pulls SDA low. */
++static bool
++bb_put(uint8_t byte)
++{
++	bool ack;
++
++	bb_where = "a byte written";
++	for (int bit = 7; bit >= 0; bit--) {
++		if (byte & (1u << bit)) {
++			bb_sda_release();
++		} else {
++			bb_sda_low();
++		}
++		fts_spin_us(bb_half_us);
++		if (!bb_scl_high()) {
++			return false;
++		}
++		fts_spin_us(bb_half_us);
++		bb_scl_low();
++	}
++	bb_sda_release();
++	fts_spin_us(bb_half_us);
++	if (!bb_scl_high()) {
++		return false;
++	}
++	fts_spin_us(bb_half_us);
++	ack = !fts_pin_level(FTS_GPIO_SDA);
++	bb_scl_low();
++	return ack;
++}
++
++static uint8_t
++bb_get(bool ack)
++{
++	uint8_t byte = 0;
++
++	bb_where = "a byte read";
++	bb_sda_release();
++	for (int bit = 0; bit < 8; bit++) {
++		fts_spin_us(bb_half_us);
++		if (!bb_scl_high()) {
++			return 0;
++		}
++		fts_spin_us(bb_half_us);
++		byte = (uint8_t)(byte << 1 | fts_pin_level(FTS_GPIO_SDA));
++		bb_scl_low();
++	}
++	if (ack) {
++		bb_sda_low();
++	} else {
++		bb_sda_release();
++	}
++	fts_spin_us(bb_half_us);
++	if (!bb_scl_high()) {
++		return 0;
++	}
++	fts_spin_us(bb_half_us);
++	bb_scl_low();
++	bb_sda_release();
++	return byte;
++}
++
++/* After a stuck line: let go of both and clock nine times, then a stop. */
++static void
++bb_recover(void)
++{
++	bb_failed = false;
++	bb_sda_release();
++	for (int i = 0; i < 9; i++) {
++		bb_scl_low();
++		fts_spin_us(bb_half_us);
++		if (!bb_scl_high()) {
++			break;
++		}
++		fts_spin_us(bb_half_us);
++	}
++	bb_scl_low();
++	bb_sda_low();
++	fts_spin_us(bb_half_us);
++	bb_scl_release();
++	bb_sda_release();
++	bb_failed = false;
++}
++
++static bool
++bb_write(const uint8_t *data, unsigned len, bool stretch)
++{
++	bool ok;
++
++	bb_failed = false;
++	bb_start();
++	ok = bb_put((uint8_t)(FTS_I2C_ADDR << 1));
++	for (unsigned i = 0; ok && !bb_failed && i < len; i++) {
++		ok = bb_put(data[i]);
++	}
++	if (!stretch || !ok || bb_failed) {
++		bb_stop();
++	}
++	if (bb_failed) {
++		bb_recover();
++		return false;
++	}
++	return ok;
++}
++
++static bool
++bb_read(uint8_t *data, unsigned len)
++{
++	bool ok;
++
++	bb_failed = false;
++	bb_start();
++	ok = bb_put((uint8_t)(FTS_I2C_ADDR << 1 | 1));
++	for (unsigned i = 0; ok && !bb_failed && i < len; i++) {
++		data[i] = bb_get(i + 1 < len);
++	}
++	bb_stop();
++	if (bb_failed) {
++		bb_recover();
++		return false;
++	}
++	return ok;
++}
++
++/* ---- the transport ------------------------------------------------------------------------------ */
++
++/*
++ * The engine's FIFO interface is switched off by the boot firmware, so the
++ * bus is driven by hand. The engine path stays available for a unit where the
++ * interface is on: sweetsfts_i2c=geni asks for it, and the pins are muxed to
++ * qup14 then.
++ */
++static void
++fts_transport(void)
++{
++	uint32_t ifdis, fw;
++
++	/* Safe now: the clocks are on. */
++	fw = fts_rd(fs.se, 0x68);
++	ifdis = fts_rd(fs.se, 0x64);
++	printf("SWEET FTS: se14 fw=%#x proto=%u if_disable_ro=%#x\n", fw,
++	    (fw >> 8) & 0xffu, ifdis);
++
++	if (!fs.want_geni) {
++		printf("SWEET FTS: the bus is driven by hand on gpio33/34\n");
++	} else if (ifdis & 1u) {
++		printf("SWEET FTS: the engine's FIFO interface is off; the bus is driven by hand\n");
++	} else if (sweet_geni_se_init(fs.se, "se14") == 0) {
++		fs.geni = true;
++		sweet_gpio_at(fs.gpio_n, FTS_GPIO_SDA, FTS_MUX_QUP14, 0, 0, false, false);
++		sweet_gpio_at(fs.gpio_n, FTS_GPIO_SCL, FTS_MUX_QUP14, 0, 0, false, false);
++		printf("SWEET FTS: the QUPv3 engine drives the bus\n");
++		return;
++	} else {
++		printf("SWEET FTS: the QUPv3 engine is not usable; the bus is driven by hand\n");
++	}
++	fs.geni = false;
++	bb_sda_release();
++	bb_scl_release();
++	fts_spin_us(bb_half_us);
++	printf("SWEET FTS: the lines at rest: SDA %s SCL %s\n",
++	    fts_pin_level(FTS_GPIO_SDA) ? "high" : "LOW",
++	    fts_pin_level(FTS_GPIO_SCL) ? "high" : "LOW");
++}
++
++/* A write, optionally without a stop so that the read that follows continues
++ * on the same bus (the FTM5 commands are read back that way). */
++static int
++fts_write(const uint8_t *tx, unsigned nt, bool stretch)
++{
++	if (fs.geni) {
++		return sweet_geni_xfer(fs.se, FTS_I2C_ADDR, tx, nt, NULL, 0, stretch);
++	}
++	return bb_write(tx, nt, stretch) ? 0 : EIO;
++}
++
++static int
++fts_read(uint8_t *rx, unsigned nr)
++{
++	if (fs.geni) {
++		return sweet_geni_xfer(fs.se, FTS_I2C_ADDR, NULL, 0, rx, nr, false);
++	}
++	return bb_read(rx, nr) ? 0 : EIO;
++}
++
++/* ---- the FTM5 protocol --------------------------------------------------------------------------- */
++
++/* The chip's identity: the hardware register at 0x20000000. */
++static bool
++fts_chip_id(void)
++{
++	static const uint8_t cmd[5] = { FTS_CMD_HW_REG_R, 0x20, 0x00, 0x00, 0x00 };
++	uint8_t id[8] = { 0 };
++
++	if (fs.geni) {
++		/* The engine transport writes at most four bytes; the system
++		 * information carries the chip id instead. */
++		printf("SWEET FTS: the chip id is read with the system information\n");
++		return true;
++	}
++	if (fts_write(cmd, sizeof(cmd), true) != 0 ||
++	    fts_read(id, sizeof(id)) != 0) {
++		printf("SWEET FTS: the controller did not answer; the transport is not working\n");
++		return false;
++	}
++	printf("SWEET FTS: chip id %02x %02x %02x %02x %02x %02x %02x %02x\n",
++	    id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]);
++	if (id[0] != 0x36u || id[1] != 0x39u) {
++		printf("SWEET FTS: unexpected chip id (36 39 expected); continuing\n");
++	}
++	return true;
++}
++
++/* The system information: the framebuffer area at 0x0000. */
++static bool
++fts_sys_info(void)
++{
++	static const uint8_t cmd[3] = { FTS_CMD_FRAMEBUFFER, 0x00, 0x00 };
++	uint8_t b[32] = { 0 };
++
++	if (fts_write(cmd, sizeof(cmd), true) != 0 || fts_read(b, sizeof(b)) != 0) {
++		printf("SWEET FTS: no system information\n");
++		return false;
++	}
++	printf("SWEET FTS: system info %02x %02x %02x %02x %02x %02x %02x %02x "
++	    "%02x %02x %02x %02x %02x %02x %02x %02x\n", b[0], b[1], b[2], b[3],
++	    b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14],
++	    b[15]);
++	/* readSysInfo(): from byte 4: api rev (2), minor, major, chip0 ver (2),
++	 * chip0 id (2), chip1 ver, chip1 id, fw ver (2). */
++	printf("SWEET FTS: api %u.%u, chip0 id %#06x, firmware %#06x, config %#06x\n",
++	    b[7], b[6], b[10] | b[11] << 8, b[16] | b[17] << 8, b[20] | b[21] << 8);
++	return true;
++}
++
++/* One event, eight bytes. The read is a write of the command without a stop
++ * followed by the read of the event. */
++static int
++fts_event(uint8_t *ev)
++{
++	uint8_t cmd[1];
++	int err;
++
++	cmd[0] = fs.ftm4 ? FTS4_CMD_READ_EVENT : FTS_CMD_READ_EVENT;
++	err = fts_write(cmd, sizeof(cmd), true);
++	if (err) {
++		return err;
++	}
++	err = fts_read(ev, FTS_EVENT_SIZE);
++	if (!err) {
++		fs.reads++;
++	}
++	return err;
++}
++
++/* The controller announces itself with a "controller ready" event after the
++ * reset; the stock driver waits for it before anything else. */
++static bool
++fts_wait_ready(unsigned timeout_ms)
++{
++	uint8_t ev[FTS_EVENT_SIZE];
++
++	for (unsigned waited = 0; waited < timeout_ms; waited += 20) {
++		if (fts_event(ev) == 0) {
++			if (ev[0] == FTS_EV_CTRL_READY) {
++				printf("SWEET FTS: controller ready after %u ms\n", waited);
++				return true;
++			}
++			if (ev[0] != FTS_EV_NONE) {
++				printf("SWEET FTS: event %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7]);
++			}
++		}
++		fts_sleep_ms(20);
++	}
++	printf("SWEET FTS: no controller ready within %u ms\n", timeout_ms);
++	return false;
++}
++
++/* ---- the touch reports --------------------------------------------------------------------------- */
++
++/* The chip's coordinates to the HID service's space. */
++static void
++fts_scale(int cx, int cy, int *x, int *y)
++{
++	int64_t nx = ((int64_t)cx * fs.hid_x) / fs.raw_x;
++	int64_t ny = ((int64_t)cy * fs.hid_y) / fs.raw_y;
++
++	if (nx < 0) {
++		nx = 0;
++	}
++	if (ny < 0) {
++		ny = 0;
++	}
++	if (nx > fs.hid_x - 1) {
++		nx = fs.hid_x - 1;
++	}
++	if (ny > fs.hid_y - 1) {
++		ny = fs.hid_y - 1;
++	}
++	if (fs.orient & 4u) {
++		int64_t t = nx;
++
++		nx = ny;
++		ny = t;
++	}
++	if (fs.orient & 1u) {
++		nx = (fs.hid_x - 1) - nx;
++	}
++	if (fs.orient & 2u) {
++		ny = (fs.hid_y - 1) - ny;
++	}
++	*x = (int)nx;
++	*y = (int)ny;
++}
++
++/*
++ * The contacts the HID service already knows are in fs.active; the argument
++ * is the new set.
 + */
 +static void
 +fts_report(uint32_t mask, const int *x, const int *y)
@@ -288,224 +742,265 @@ index 0000000..b8d0c4a
 +	fs.active = mask;
 +}
 +
-+/* One eight-byte FingerTipS event. */
 +static void
-+fts_event(const uint8_t *ev)
++fts_release_all(void)
 +{
++	fts_report(0, fs.x, fs.y);
++	fs.contacts = 0;
++}
++
++/* The FTM5 event: byte 0 the event id, byte 1 the finger and the touch type. */
++static void
++fts_event_ftm5(const uint8_t *ev)
++{
++	unsigned id, type;
++	int cx, cy, x, y;
++
 +	switch (ev[0]) {
 +	case FTS_EV_ENTER:
-+	case FTS_EV_MOTION: {
-+		unsigned id = ev[1] & 0x0fu;
-+		int rx = ((int)ev[2] << 4) | ((ev[4] & 0xf0u) >> 4);
-+		int ry = ((int)ev[3] << 4) | (ev[4] & 0x0fu);
++	case FTS_EV_MOTION:
++		id = (ev[1] & 0xf0u) >> 4;
++		type = ev[1] & 0x0fu;
 +		if (id >= FTS_MAX_TOUCH) {
 +			return;
 +		}
-+		if (rx > fs.max_x) {
-+			fs.max_x = rx;
++		cx = ((int)ev[3] & 0x0f) << 8 | ev[2];
++		cy = (int)ev[4] << 4 | ((ev[3] & 0xf0u) >> 4);
++		if (type == FTS_TOUCH_HOVER) {
++			/* A hovering finger is not a touch: release it. */
++			fs.contacts &= ~(1u << id);
++			fts_report(fs.contacts, fs.x, fs.y);
++			return;
 +		}
-+		if (ry > fs.max_y) {
-+			fs.max_y = ry;
-+		}
-+		fs.x[id] = fts_scale(rx, fs.xraw, FTS_PANEL_X);
-+		fs.y[id] = fts_scale(ry, fs.yraw, FTS_PANEL_Y);
++		fts_scale(cx, cy, &x, &y);
++		fs.x[id] = x;
++		fs.y[id] = y;
 +		fs.contacts |= 1u << id;
 +		fts_report(fs.contacts, fs.x, fs.y);
 +		break;
-+	}
-+	case FTS_EV_LEAVE: {
-+		unsigned id = ev[1] & 0x0fu;
++	case FTS_EV_LEAVE:
++		id = (ev[1] & 0xf0u) >> 4;
 +		if (id < FTS_MAX_TOUCH) {
 +			fs.contacts &= ~(1u << id);
 +			fts_report(fs.contacts, fs.x, fs.y);
 +		}
 +		break;
-+	}
-+	case FTS_EV_KEY: {
-+		/* event[2] is the button bitmap; bit i is fts,key-codes[i]. */
-+		uint32_t now = ev[2] & FTS_KEY_MASK;
-+		bool down = (now & FTS_KEY_MASK) != 0;
-+		bool was = (fs.keys & FTS_KEY_MASK) != 0;
-+		if (down != was) {
-+			sweet_hid_key(FTS_KEY_HID, down);
++	case FTS_EV_USER:
++		if (ev[1] == FTS_EV_TYPE_KEY) {
++			/* The key bitmap: the stock driver reports a key when its
++			 * bit clears, and the Mi 8 has no capacitive keys. */
++			if (ev[2] != fs.keys) {
++				printf("SWEET FTS: key bitmap %#x -> %#x\n", fs.keys,
++				    ev[2]);
++				fs.keys = ev[2];
++			}
 +		}
-+		fs.keys = now;
 +		break;
-+	}
++	case FTS_EV_STATUS:
++		/* The echo of a command; nothing to do. */
++		break;
 +	default:
 +		break;
 +	}
 +}
 +
-+/* Drain the event FIFO; the chip returns 0x00 when there is nothing left. */
-+static int
-+fts_poll(void)
++/* The legacy FTM4 event: byte 0 [7:4] the finger and [3:0] the type. */
++static void
++fts_event_ftm4(const uint8_t *ev)
 +{
-+	const uint8_t cmd[1] = {FTS_FIFO_READONE};
-+	for (unsigned n = 0; n < FTS_FIFO_DEPTH; ++n) {
-+		uint8_t ev[FTS_EVENT_SIZE];
-+		int err = fts_read_cmd(cmd, sizeof(cmd), ev, sizeof(ev));
-+		if (err) {
-+			return err;
++	unsigned id = (ev[0] & 0xf0u) >> 4;
++	unsigned type = ev[0] & 0x0fu;
++	int cx, cy, x, y;
++
++	switch (type) {
++	case FTS4_EV_DOWN:
++	case FTS4_EV_MOVE:
++		if (id >= FTS_MAX_TOUCH) {
++			return;
 +		}
-+		if (ev[0] == FTS_EV_NO_EVENT) {
-+			break;
++		cx = (int)ev[2] << 4 | ((ev[4] & 0xf0u) >> 4);
++		cy = (int)ev[3] << 4 | (ev[4] & 0x0fu);
++		fts_scale(cx, cy, &x, &y);
++		fs.x[id] = x;
++		fs.y[id] = y;
++		fs.contacts |= 1u << id;
++		fts_report(fs.contacts, fs.x, fs.y);
++		break;
++	case FTS4_EV_UP:
++		if (id < FTS_MAX_TOUCH) {
++			fs.contacts &= ~(1u << id);
++			fts_report(fs.contacts, fs.x, fs.y);
 +		}
-+		fts_event(ev);
++		break;
++	default:
++		break;
 +	}
-+	return 0;
 +}
++
++static void
++fts_handle(const uint8_t *ev)
++{
++	fs.events++;
++	if (fs.ftm4) {
++		fts_event_ftm4(ev);
++	} else {
++		fts_event_ftm5(ev);
++	}
++}
++
++/* ---- the start-up ------------------------------------------------------------------------------- */
++
++/*
++ * The reset: the line is active low, the stock driver holds it for 20 ms and
++ * then waits for the chip's calibration before the first I2C access.
++ */
++static void
++fts_reset(void)
++{
++	sweet_gpio_at(fs.gpio_n, FTS_GPIO_RESET, 0, 3, 7, true, false);
++	fts_sleep_ms(20);
++	sweet_gpio_at(fs.gpio_n, FTS_GPIO_RESET, 0, 3, 7, true, true);
++	printf("SWEET FTS: reset released\n");
++	fts_sleep_ms(100);
++}
++
++/* Switch the scanning on and wait for the echo of the command. */
++static bool
++fts_scan_on(void)
++{
++	static const uint8_t cmd[3] = { FTS_CMD_SCAN_MODE, FTS_SCAN_ACTIVE,
++	    FTS_SCAN_SETTINGS };
++	uint8_t ev[FTS_EVENT_SIZE];
++
++	if (fts_write(cmd, sizeof(cmd), false) != 0) {
++		printf("SWEET FTS: the scan mode command was not acknowledged\n");
++		return false;
++	}
++	for (unsigned waited = 0; waited < 500u; waited += 20) {
++		if (fts_event(ev) == 0 && ev[0] == FTS_EV_STATUS &&
++		    ev[1] == FTS_EV_TYPE_ECHO) {
++			printf("SWEET FTS: scanning on (the command is echoed)\n");
++			return true;
++		}
++		fts_sleep_ms(20);
++	}
++	printf("SWEET FTS: no echo of the scan mode command; watching anyway\n");
++	return false;
++}
++
++/* ---- the loop ----------------------------------------------------------------------------------- */
++
++/*
++ * The chip holds the interrupt line low while its FIFO is not empty; the line
++ * goes high when the FIFO is empty. The events are read while it is low.
++ */
++static void
++fts_loop(void)
++{
++	uint8_t ev[FTS_EVENT_SIZE];
++
++	printf("SWEET FTS: running, %d raw x %d raw -> %d x %d, poll 2 ms\n",
++	    fs.raw_x, fs.raw_y, fs.hid_x, fs.hid_y);
++	while (!fs.dead) {
++		if (!fts_pin_level(FTS_GPIO_IRQ)) {
++			for (unsigned i = 0; i < 32u; i++) {
++				if (fts_event(ev) != 0) {
++					if ((fs.errors++ % 100u) == 0u) {
++						printf("SWEET FTS: read error\n");
++					}
++					if (fs.errors > 200u) {
++						printf("SWEET FTS: giving up on the controller\n");
++						fs.dead = true;
++					}
++					break;
++				}
++				fs.errors = 0;
++				if (ev[0] == FTS_EV_NONE) {
++					break;
++				}
++				fts_handle(ev);
++			}
++			if ((fs.events % 200u) == 0u) {
++				printf("SWEET FTS: %u events, %u reads\n", fs.events,
++				    fs.reads);
++			}
++		} else {
++			fts_sleep_ms(2);
++		}
++	}
++}
++
++/* ---- the thread --------------------------------------------------------------------------------- */
 +
 +static void
 +sweet_fts_thread(__unused void *arg, __unused wait_result_t result)
 +{
 +	unsigned delay_s = 45;
-+	unsigned errors = 0, ticks = 0;
-+	int nogpio = 0, noclk = 0, norc = 0, norail = 0;
-+	uint32_t v = 0;
++	unsigned proto = 0;
 +
 +	(void)PE_parse_boot_argn("sweetsftsdelay", &delay_s, sizeof(delay_s));
-+	(void)PE_parse_boot_argn("sweetsfts_nogpio", &nogpio, sizeof(nogpio));
-+	(void)PE_parse_boot_argn("sweetsfts_noclk", &noclk, sizeof(noclk));
-+	(void)PE_parse_boot_argn("sweetsfts_norc", &norc, sizeof(norc));
-+	(void)PE_parse_boot_argn("sweetsfts_norail", &norail, sizeof(norail));
-+	(void)PE_parse_boot_argn("sweetsfts_xraw", &fs.xraw, sizeof(fs.xraw));
-+	(void)PE_parse_boot_argn("sweetsfts_yraw", &fs.yraw, sizeof(fs.yraw));
-+	fs.gcc_mask = (1u << FTS_VOTE_BIT) | FTS_VOTE_WRAP;
-+	fs.gcc_cbcr = FTS_GCC_CBCR;
-+	fs.gcc_rcg = FTS_GCC_RCG;
-+	if (PE_parse_boot_argn("sweetsfts_gccmask", &v, sizeof(v)) && v) {
-+		fs.gcc_mask = v;
++	(void)PE_parse_boot_argn("sweetsfts_geni", &fs.want_geni, sizeof(fs.want_geni));
++	(void)PE_parse_boot_argn("sweetsfts_orient", &fs.orient, sizeof(fs.orient));
++	(void)PE_parse_boot_argn("sweetsfts_xraw", &fs.raw_x, sizeof(fs.raw_x));
++	(void)PE_parse_boot_argn("sweetsfts_yraw", &fs.raw_y, sizeof(fs.raw_y));
++	(void)PE_parse_boot_argn("sweetsfts_hidmax", &fs.hid_y, sizeof(fs.hid_y));
++	if (PE_parse_boot_argn("sweetsfts_proto", &proto, sizeof(proto)) && proto) {
++		fs.ftm4 = true;
 +	}
-+	v = 0;
-+	if (PE_parse_boot_argn("sweetsfts_cbcr", &v, sizeof(v)) && v) {
-+		fs.gcc_cbcr = v;
++	if (fs.raw_x <= 0 || fs.raw_y <= 0) {
++		fs.raw_x = FTS_RAW_X;
++		fs.raw_y = FTS_RAW_Y;
 +	}
-+	v = 0;
-+	if (PE_parse_boot_argn("sweetsfts_rcg", &v, sizeof(v)) && v) {
-+		fs.gcc_rcg = v;
++	if (fs.hid_y <= 0) {
++		fs.hid_y = FTS_HID_Y;
 +	}
-+	if (fs.xraw <= 0 || fs.yraw <= 0) {
-+		fs.xraw = FTS_RAW_X;
-+		fs.yraw = FTS_RAW_Y;
-+	}
-+	printf("SWEET FTS: dipper ST FTS, starting in %u s (raw %dx%d -> %dx%d)\n",
-+	    delay_s, fs.xraw, fs.yraw, FTS_PANEL_X, FTS_PANEL_Y);
-+	fts_wait(delay_s * 1000u);
++	fs.hid_x = FTS_HID_X;
++	printf("SWEET FTS: dipper ST FTS, starting in %u s (raw %dx%d -> %d x %d, %s)\n",
++	    delay_s, fs.raw_x, fs.raw_y, fs.hid_x, fs.hid_y,
++	    fs.ftm4 ? "FTM4" : "FTM5");
++	fts_sleep_ms(delay_s * 1000u);
 +
++	/* Mapping alone touches no device. */
 +	fs.gcc = ml_io_map(FTS_GCC_PA, 0x60000);
-+	fs.gpio = ml_io_map(FTS_TLMM_NORTH, 0x80000);
-+	fs.se = ml_io_map(FTS_SE_PA, 0x4000);
-+	if (!fs.gcc || !fs.gpio || !fs.se) {
++	fs.gpio_n = ml_io_map(FTS_TLMM_NORTH, 0x80000);
++	fs.gpio_s = ml_io_map(FTS_TLMM_SOUTH, 0x20000);
++	if (!fs.gcc || !fs.gpio_n || !fs.gpio_s) {
 +		printf("SWEET FTS: MMIO mapping failed\n");
 +		goto out;
 +	}
-+	printf("SWEET FTS: maps gcc=%p gpio=%p se=%p\n", (void *)fs.gcc,
-+	    (void *)fs.gpio, (void *)fs.se);
++	printf("SWEET FTS: maps gcc=%p gpio=%p/%p\n", (void *)fs.gcc,
++	    (void *)fs.gpio_n, (void *)fs.gpio_s);
 +
-+	if (!noclk) {
-+		if (norc) {
-+			/* Vote only: leave the clock source as the bootloader set it. */
-+			uint32_t before = fts_rd(fs.gcc, FTS_GCC_VOTE);
-+			fts_wr(fs.gcc, FTS_GCC_VOTE, before | fs.gcc_mask);
-+			printf("SWEET FTS: gcc vote %#x -> %#x (rcg skipped)\n",
-+			    before, fts_rd(fs.gcc, FTS_GCC_VOTE));
-+		} else if (!fts_clocks()) {
-+			goto out;
-+		}
-+	} else {
-+		printf("SWEET FTS: clocks skipped (sweetsfts_noclk=1)\n");
-+	}
-+
-+	if (nogpio) {
-+		printf("SWEET FTS: gpio writes skipped (sweetsfts_nogpio=1)\n");
-+	} else {
-+		/* gpio33/34 carry qup14; gpio31 is the IRQ, gpio32 the reset. */
-+		sweet_gpio_at(fs.gpio, FTS_GPIO_SDA, FTS_MUX_QUP14, 0, 0, false, false);
-+		sweet_gpio_at(fs.gpio, FTS_GPIO_SCL, FTS_MUX_QUP14, 0, 0, false, false);
-+		sweet_gpio_at(fs.gpio, FTS_GPIO_IRQ, 0, 3, 7, false, false);
-+		sweet_gpio_at(fs.gpio, FTS_GPIO_RESET, 0, 3, 7, true, true);
-+		printf("SWEET FTS: gpio33/34 qup14, gpio31 irq, gpio32 reset\n");
-+	}
-+
-+	if (!norail) {
-+		/*
-+		 * The Mi 8 apps RSC is at 0x179c0000, not sweet's or fajita's;
-+		 * a TCS write at the wrong base freezes the SoC, so the driver
-+		 * hands its own bases to the RPMh helper.
-+		 */
-+		int perr = sweet_rpmh_vreg_enable_at("ldoa28", FTS_AVDD_MV,
-+		    FTS_RSC_PA, FTS_TCS_PA);
-+		printf("SWEET FTS: ldoa28 vote -> %d (rsc %#x tcs %#x)\n", perr,
-+		    FTS_RSC_PA, FTS_TCS_PA);
-+		if (perr) {
-+			printf("SWEET FTS: no avdd; the controller will not answer\n");
-+		}
-+	} else {
-+		printf("SWEET FTS: rail vote skipped (sweetsfts_norail=1)\n");
-+	}
-+
-+	if (sweet_geni_se_init(fs.se, "se14") != 0) {
-+		printf("SWEET FTS: the QUPv3 engine is not usable; stopping\n");
++	/* 1. the clocks: nothing at the engine's address is touched before this */
++	if (!fts_clocks()) {
 +		goto out;
 +	}
-+
-+	if (!nogpio) {
-+		fts_reset();
++	/* 2. the supplies */
++	fts_power();
++	fts_rail();
++	/* 3. the transport: the engine is read for the first time here */
++	fs.se = ml_io_map(FTS_SE_PA, FTS_SE_SIZE);
++	if (!fs.se) {
++		printf("SWEET FTS: MMIO mapping failed\n");
++		goto out;
++	}
++	fts_transport();
++	/* 4. the reset, with the stock driver's timings */
++	fts_reset();
++	/* 5. the controller */
++	if (!fts_wait_ready(2000)) {
++		goto out;
 +	}
 +	if (!fts_chip_id()) {
 +		goto out;
 +	}
++	fts_sys_info();
++	fts_scan_on();
 +
-+	/* Start scanning: multi-touch sense on, key sense on, chip interrupt on. */
-+	const uint8_t sense_on[1] = {FTS_CMD_SENSE_ON};
-+	const uint8_t key_on[1] = {FTS_CMD_KEY_ON};
-+	if (fts_write(sense_on, sizeof(sense_on)) != 0 ||
-+	    fts_write(key_on, sizeof(key_on)) != 0) {
-+		printf("SWEET FTS: sense on failed\n");
-+		goto out;
-+	}
-+	/* 0xb6 + the 16-bit IER address + the value: four bytes, one FIFO word. */
-+	uint8_t ierw[4] = {FTS_CMD_HW_REG_W, (uint8_t)(FTS_IER_ADDR >> 8),
-+	    (uint8_t)(FTS_IER_ADDR & 0xffu), FTS_IER_ENABLE};
-+	if (fts_write(ierw, sizeof(ierw)) != 0) {
-+		printf("SWEET FTS: chip interrupt enable failed (polling only)\n");
-+	}
-+	fts_wait(50);
-+
-+	printf("SWEET FTS: running, 1080x2248, poll=10ms\n");
-+	while (!fs.dead) {
-+		/* The IRQ line is active low; read the FIFO at least every 100 ms. */
-+		if (fs.contacts ||
-+		    !(fts_rd(fs.gpio, FTS_GPIO_IO(FTS_GPIO_IRQ)) & 1u) ||
-+		    (++ticks % 10u) == 0) {
-+			int err = fts_poll();
-+			if (err) {
-+				if ((errors++ % 100u) == 0) {
-+					printf("SWEET FTS: report err=%d\n", err);
-+				}
-+				if (errors == 10) {
-+					fts_report(0, fs.x, fs.y);
-+				}
-+				if (errors > 200) {
-+					printf("SWEET FTS: giving up on the controller\n");
-+					fs.dead = true;
-+					break;
-+				}
-+			} else {
-+				errors = 0;
-+				if ((ticks % 300u) == 0) {
-+					/* The raw range tells how to set sweetsfts_xraw/yraw. */
-+					printf("SWEET FTS: raw max x=%d y=%d\n",
-+					    fs.max_x, fs.max_y);
-+				}
-+			}
-+		}
-+		fts_wait(10);
-+	}
-+	fts_report(0, fs.x, fs.y);
++	/* 6. the events */
++	fts_loop();
 +out:
-+	fts_report(0, fs.x, fs.y);
++	fts_release_all();
 +	(void)thread_terminate(current_thread());
 +	thread_block(THREAD_CONTINUE_NULL);
 +}
