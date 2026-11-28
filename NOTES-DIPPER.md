@@ -109,11 +109,43 @@ brings up all eight cores with the Mi 8 panel geometry.
    the end — a watcher that only looks for the file name flashes a
    half-written image.
 
+### ST FTS touch driver (patches 0215–0217)
+
+`bsd/dev/sweet_fts.c` drives the Mi 8's ST FTS controller. It reuses the QUPv3
+FIFO engine from `bsd/dev/sweet_touch.c` (patch 0215 makes the serial engine a
+parameter, so one image serves several controllers) and the same HID path
+(`sweet_hid_touch()` / `sweet_hid_key()`).
+
+| Item | Value | Source |
+|---|---|---|
+| I²C engine | QUPv3 **SE14**, `i2c@a98000` | `boards/dipper/dipper.dtb` `/soc/i2c@a98000` |
+| I²C address | `0x49` | `fts@49`, `compatible = "st,fts"` |
+| I²C pins | gpio33/gpio34, function `qup14` (mux 2) | `qupv3_se14_i2c_pins` |
+| IRQ | gpio31, level low (`0x2008`) | `fts,irq-gpio` |
+| Reset | gpio32, active low | `fts,reset-gpio` |
+| Keys | `0x9e` (home), `0x8b` (menu) | `fts,key-num`, `fts,key-codes` |
+| avdd | PM8998 **ldoa28**, 3.3 V | `avdd-supply`, `regulator-init-voltage` |
+| apps RPMh RSC | `0x179c0000`, TCS `+0xd00` | `/soc/rsc@179c0000` |
+
+Enable with `sweetsfts=1`; **off by default**, so fajita's RMI4 path
+(`sweetts=1`) is untouched. Bisect switches: `sweetsfts_nogpio`,
+`sweetsfts_noclk`, `sweetsfts_norc`, `sweetsfts_norail`, plus
+`sweetsfts_gccmask`/`sweetsfts_cbcr`/`sweetsfts_rcg` and
+`sweetsfts_xraw`/`sweetsfts_yraw`/`sweetsftsdelay`.
+
+Still open (needs a device):
+
+* the GCC branch vote for SE14 (bit 28 of `gcc 0x5200c`) and its CBCR/RCG
+  addresses are interpolated from the two measured engines (SE9 → bit 23,
+  SE12 → bit 26; SE9 CBCR `0x18144`, SE12 CBCR `0x184d4`, stride `0x130`);
+* `st_fts_e1.ftb` is **not** uploaded — the driver assumes the firmware in the
+  chip answers; the production limits (`stm_fts_production_limits.csv`) are
+  not applied either;
+* the raw touch space is 1080×2160 (the Android driver) and is scaled to the
+  1080×2248 panel.
+
 ### Still open
 
-* **ST FTS touch** — the Mi 8 touch (I²C `0xa98000`, addr `0x49`, irq gpio 31,
-  reset gpio 32) needs its own HID driver; fajita's RMI4 driver does not apply.
-  `sweettouch=0` until then, so the lock screen cannot be swiped.
 * **PM8998 keys** — `sweetkeys=0` for the same reason.
 * **GPU** — still the fajita stage-1 probe (read-only), no Metal yet.
 

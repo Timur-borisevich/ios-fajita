@@ -1,0 +1,364 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 8a73b62..de3a292 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -203,28 +203,28 @@ touch_clocks(void)
+ 
+ /* Called only for a transfer started by this driver, including a stretched TX. */
+ static void
+-touch_abort(void)
++touch_abort_at(vm_offset_t se)
+ {
+-	touch_wr(st.se, SE_CTRL, 2); /* abort M command, release held bus */
++	touch_wr(se, SE_CTRL, 2); /* abort M command, release held bus */
+ 	bool done = false;
+ 	for (unsigned i = 0; i < 5000; ++i) {
+-		if (touch_rd(st.se, SE_IRQ) & (1u << 5)) {
++		if (touch_rd(se, SE_IRQ) & (1u << 5)) {
+ 			done = true;
+ 			break;
+ 		}
+ 		delay(1);
+ 	}
+-	if (!done || !touch_wait_clear(st.se, SE_STATUS, 1u)) {
++	if (!done || !touch_wait_clear(se, SE_STATUS, 1u)) {
+ 		st.dead = true;
+ 		printf("SWEET TOUCH: abort failed status=%#x irq=%#x; stopping\n",
+-		    touch_rd(st.se, SE_STATUS), touch_rd(st.se, SE_IRQ));
++		    touch_rd(se, SE_STATUS), touch_rd(se, SE_IRQ));
+ 	}
+ 	/* Bound drain even if the hardware reports an impossible FIFO count. */
+-	for (unsigned i = 0; i < 64 && (touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu); ++i) {
+-		(void)touch_rd(st.se, SE_RX);
++	for (unsigned i = 0; i < 64 && (touch_rd(se, SE_RX_COUNT) & 0x1ffffffu); ++i) {
++		(void)touch_rd(se, SE_RX);
+ 	}
+-	touch_wr(st.se, SE_IRQ_CLR, 0xffffffffu);
+-	if (touch_rd(st.se, SE_TX_COUNT) & 0xfffffffu) {
++	touch_wr(se, SE_IRQ_CLR, 0xffffffffu);
++	if (touch_rd(se, SE_TX_COUNT) & 0xfffffffu) {
+ 		st.dead = true;
+ 		printf("SWEET TOUCH: TX FIFO not empty after abort; stopping\n");
+ 	}
+@@ -232,32 +232,32 @@ touch_abort(void)
+ 
+ /* Keep all observed bits for diagnostics, even if a watermark was cleared. */
+ static uint32_t
+-touch_irq(void)
++touch_irq_at(vm_offset_t se)
+ {
+-	st.irq_last = touch_rd(st.se, SE_IRQ);
++	st.irq_last = touch_rd(se, SE_IRQ);
+ 	st.irq_status |= st.irq_last;
+ 	return st.irq_last;
+ }
+ 
+-/* One Linux-style FIFO message. TX is at most 3 bytes; RX at most 90. */
++/* One Linux-style FIFO message. TX is at most 4 bytes (one FIFO word); RX at most 90. */
+ static int
+-touch_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+-    unsigned nr, bool stretch)
++touch_msg_run_at(vm_offset_t se, uint8_t addr, const uint8_t *tx, unsigned nt,
++    uint8_t *rx, unsigned nr, bool stretch)
+ {
+-	if (st.dead || nt > 3 || nr > 90 || (nt && nr) || (!nt && !nr)) {
++	if (st.dead || nt > 4 || nr > 90 || (nt && nr) || (!nt && !nr)) {
+ 		return EIO;
+ 	}
+-	if (!touch_wait_clear(st.se, SE_STATUS, 1u)) {
++	if (!touch_wait_clear(se, SE_STATUS, 1u)) {
+ 		st.dead = true; /* no other SE7 owner is supported */
+ 		return EBUSY;
+ 	}
+-	touch_wr(st.se, SE_IRQ_CLR, 0xffffffffu);
+-	touch_wr(st.se, SE_TX_WM, nt ? 1u : 0u);
++	touch_wr(se, SE_IRQ_CLR, 0xffffffffu);
++	touch_wr(se, SE_TX_WM, nt ? 1u : 0u);
+ 	/* Both lengths are programmed for every command (mainline geni_se does the
+ 	 * same); a write+repeated-start read needs TX_LEN even though it is a read. */
+-	touch_wr(st.se, SE_TX_LEN, nt);
+-	touch_wr(st.se, SE_RX_LEN, nr);
+-	touch_wr(st.se, SE_CMD, ((nr ? 2u : 1u) << 27) |
++	touch_wr(se, SE_TX_LEN, nt);
++	touch_wr(se, SE_RX_LEN, nr);
++	touch_wr(se, SE_CMD, ((nr ? 2u : 1u) << 27) |
+ 	    ((uint32_t)addr << 9) | (stretch ? 4u : 0u));
+ 	{
+ 		static unsigned dbg;
+@@ -265,16 +265,16 @@ touch_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+ 			dbg++;
+ 			printf("SWEET TS: se cmd=%#x addr=%#x txlen=%#x rxlen=%#x status=%#x "
+ 			    "irq=%#x irqen=%#x out=%#x cgc=%#x dma=%#x\n",
+-			    touch_rd(st.se, SE_CMD), addr, touch_rd(st.se, SE_TX_LEN),
+-			    touch_rd(st.se, SE_RX_LEN), touch_rd(st.se, SE_STATUS),
+-			    touch_rd(st.se, SE_IRQ), touch_rd(st.se, SE_IRQ_EN),
+-			    touch_rd(st.se, 0x24), touch_rd(st.se, 0x28),
+-			    touch_rd(st.se, SE_DMA));
++			    touch_rd(se, SE_CMD), addr, touch_rd(se, SE_TX_LEN),
++			    touch_rd(se, SE_RX_LEN), touch_rd(se, SE_STATUS),
++			    touch_rd(se, SE_IRQ), touch_rd(se, SE_IRQ_EN),
++			    touch_rd(se, 0x24), touch_rd(se, 0x28),
++			    touch_rd(se, SE_DMA));
+ 		}
+ 	}
+ 	int err = ETIMEDOUT;
+ 	for (unsigned i = 0; i < 20000; ++i) {
+-		uint32_t irq = touch_irq();
++		uint32_t irq = touch_irq_at(se);
+ 		if (irq & SE_ERRORS) {
+ 			err = (irq & SE_NACK) ? ENXIO : EIO;
+ 			/* A completed NACK is normal during address probing. Aborting an
+@@ -282,12 +282,12 @@ touch_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+ 			 * and leave a clean idle engine available for the other IC. */
+ 			for (unsigned j = 0; j < 5000 && !(irq & SE_DONE); ++j) {
+ 				delay(1);
+-				irq = touch_irq();
++				irq = touch_irq_at(se);
+ 			}
+-			if ((irq & SE_DONE) && !(touch_rd(st.se, SE_STATUS) & 1u) &&
+-			    !(touch_rd(st.se, SE_TX_COUNT) & 0xfffffffu) &&
+-			    !(touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu)) {
+-				touch_wr(st.se, SE_IRQ_CLR, irq);
++			if ((irq & SE_DONE) && !(touch_rd(se, SE_STATUS) & 1u) &&
++			    !(touch_rd(se, SE_TX_COUNT) & 0xfffffffu) &&
++			    !(touch_rd(se, SE_RX_COUNT) & 0x1ffffffu)) {
++				touch_wr(se, SE_IRQ_CLR, irq);
+ 				return err;
+ 			}
+ 			break;
+@@ -297,17 +297,17 @@ touch_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+ 			for (unsigned j = 0; j < nt; ++j) {
+ 				word |= (uint32_t)tx[j] << (8u * j);
+ 			}
+-			touch_wr(st.se, SE_TX, word);
++			touch_wr(se, SE_TX, word);
+ 			st.sent = nt;
+-			touch_wr(st.se, SE_TX_WM, 0);
++			touch_wr(se, SE_TX_WM, 0);
+ 		}
+-		uint32_t count = touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu;
++		uint32_t count = touch_rd(se, SE_RX_COUNT) & 0x1ffffffu;
+ 		if (count > 64 || count > (nr - st.got + 3u) / 4u) {
+ 			err = EIO;
+ 			break;
+ 		}
+ 		while (count--) {
+-			uint32_t word = touch_rd(st.se, SE_RX);
++			uint32_t word = touch_rd(se, SE_RX);
+ 			for (unsigned j = 0; j < 4 && st.got < nr; ++j) {
+ 				rx[st.got++] = (uint8_t)(word >> (8u * j));
+ 			}
+@@ -315,11 +315,11 @@ touch_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+ 		/* DONE is checked after draining RX, so final short words aren't lost. */
+ 		if (irq & SE_DONE) {
+ 			/* Re-sample after the final drain; a late error must beat DONE. */
+-			irq = touch_irq();
++			irq = touch_irq_at(se);
+ 			if (irq & SE_ERRORS) {
+ 				continue;
+ 			}
+-			touch_wr(st.se, SE_IRQ_CLR, irq);
++			touch_wr(se, SE_IRQ_CLR, irq);
+ 			if (st.got == nr && st.sent == nt) {
+ 				return 0;
+ 			}
+@@ -327,40 +327,54 @@ touch_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+ 			break;
+ 		}
+ 		/* Preserve DONE/errors if they arrive during this iteration. */
+-		touch_wr(st.se, SE_IRQ_CLR, irq & (SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ));
++		touch_wr(se, SE_IRQ_CLR, irq & (SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ));
+ 		delay(1);
+ 	}
+-	touch_abort();
++	touch_abort_at(se);
+ 	return err;
+ }
+ 
+ static int
+-touch_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+-    unsigned nr, bool stretch)
++touch_msg_at(vm_offset_t se, uint8_t addr, const uint8_t *tx, unsigned nt,
++    uint8_t *rx, unsigned nr, bool stretch)
+ {
+ 	st.irq_status = st.irq_last = 0;
+ 	st.sent = st.got = 0;
+-	int err = touch_msg_run(addr, tx, nt, rx, nr, stretch);
++	int err = touch_msg_run_at(se, addr, tx, nt, rx, nr, stretch);
+ 	if (st.probing) {
+ 		printf("SWEET TOUCH: probe xfer addr=%#x %s len=%u stretch=%u err=%d irq=%#x seen=%#x tx=%u rx=%u status=%#x\n",
+ 		    addr, nr ? "read" : "write", nr ? nr : nt, stretch ? 1u : 0u,
+ 		    err, st.irq_last, st.irq_status, st.sent, st.got,
+-		    touch_rd(st.se, SE_STATUS));
++		    touch_rd(se, SE_STATUS));
+ 	}
+ 	return err;
+ }
+ 
+ static int
+-touch_read(uint8_t addr, uint16_t reg, bool wide, uint8_t *buf, unsigned len)
++touch_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
++    unsigned nr, bool stretch)
++{
++	return touch_msg_at(st.se, addr, tx, nt, rx, nr, stretch);
++}
++
++static int
++touch_read_at(vm_offset_t se, uint8_t addr, uint16_t reg, bool wide,
++    uint8_t *buf, unsigned len)
+ {
+ 	uint8_t ptr[2] = {(uint8_t)(reg >> 8), (uint8_t)reg};
+-	int err = touch_msg(addr, wide ? ptr : ptr + 1, wide ? 2u : 1u,
++	int err = touch_msg_at(se, addr, wide ? ptr : ptr + 1, wide ? 2u : 1u,
+ 	    NULL, 0, true);
+ 	if (err) {
+ 		return err;
+ 	}
+ 	/* STOP_STRETCH on the pointer write retains the bus for a repeated START. */
+-	return touch_msg(addr, NULL, 0, buf, len, false);
++	return touch_msg_at(se, addr, NULL, 0, buf, len, false);
++}
++
++static int
++touch_read(uint8_t addr, uint16_t reg, bool wide, uint8_t *buf, unsigned len)
++{
++	return touch_read_at(st.se, addr, reg, wide, buf, len);
+ }
+ 
+ static int
+@@ -534,63 +548,97 @@ touch_focaltech(void)
+ }
+ 
+ static bool
+-touch_se_init(void)
++touch_se_init_at(vm_offset_t se, const char *who)
+ {
+-	uint32_t fw = touch_rd(st.se, SE_FW);
+-	uint32_t tx = touch_rd(st.se, SE_HW_TX), rx = touch_rd(st.se, SE_HW_RX);
+-	printf("SWEET TOUCH: se7 fw=%#x proto=%u status=%#x tx=%#x rx=%#x ios=%#x\n",
+-	    fw, (fw >> 8) & 0xffu, touch_rd(st.se, SE_STATUS), tx, rx,
+-	    touch_rd(st.se, 0x908));
+-	if (((fw >> 8) & 0xffu) != 3u || (touch_rd(st.se, 0x64) & 1u) ||
++	uint32_t fw = touch_rd(se, SE_FW);
++	uint32_t tx = touch_rd(se, SE_HW_TX), rx = touch_rd(se, SE_HW_RX);
++	printf("SWEET TOUCH: %s fw=%#x proto=%u status=%#x tx=%#x rx=%#x ios=%#x\n",
++	    who, fw, (fw >> 8) & 0xffu, touch_rd(se, SE_STATUS), tx, rx,
++	    touch_rd(se, 0x908));
++	if (((fw >> 8) & 0xffu) != 3u || (touch_rd(se, 0x64) & 1u) ||
+ 	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
+ 	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
+ 		printf("SWEET TOUCH: need ABL-loaded I2C firmware and 32-bit FIFOs; probes skipped\n");
+ 		return false;
+ 	}
+-	if (touch_rd(st.se, SE_STATUS) & 0x1001u) {
+-		printf("SWEET TOUCH: SE7 already busy; probes skipped\n");
++	if (touch_rd(se, SE_STATUS) & 0x1001u) {
++		printf("SWEET TOUCH: %s already busy; probes skipped\n", who);
+ 		return false;
+ 	}
+-	touch_wr(st.se, 0xe18, 0); /* no GSI events */
+-	touch_wr(st.se, 0xe1c, 0); /* mask external IRQ routing; poll local status */
+-	touch_wr(st.se, 0x644, 0);
+-	touch_wr(st.se, SE_IRQ_CLR, 0xffffffffu);
+-	touch_wr(st.se, 0x648, 0xffffffffu);
+-	touch_wr(st.se, SE_DMA, 0);
+-	touch_wr(st.se, 0x28, touch_rd(st.se, 0x28) | 0x7fu);
+-	touch_wr(st.se, 0xe30, touch_rd(st.se, 0xe30) | 0x0fu);
+-	touch_wr(st.se, 0x24, 0x7f);
+-	touch_wr(st.se, 0x20, 1);
+-	touch_wr(st.se, SE_CLK_SEL, 0);
+-	touch_wr(st.se, SE_MCLK, (7u << 4) | 1u);
+-	touch_wr(st.se, SE_SCL, (10u << 20) | (11u << 10) | 26u); /* 100 kHz */
++	touch_wr(se, 0xe18, 0); /* no GSI events */
++	touch_wr(se, 0xe1c, 0); /* mask external IRQ routing; poll local status */
++	touch_wr(se, 0x644, 0);
++	touch_wr(se, SE_IRQ_CLR, 0xffffffffu);
++	touch_wr(se, 0x648, 0xffffffffu);
++	touch_wr(se, SE_DMA, 0);
++	touch_wr(se, 0x28, touch_rd(se, 0x28) | 0x7fu);
++	touch_wr(se, 0xe30, touch_rd(se, 0xe30) | 0x0fu);
++	touch_wr(se, 0x24, 0x7f);
++	touch_wr(se, 0x20, 1);
++	touch_wr(se, SE_CLK_SEL, 0);
++	touch_wr(se, SE_MCLK, (7u << 4) | 1u);
++	touch_wr(se, SE_SCL, (10u << 20) | (11u << 10) | 26u); /* 100 kHz */
+ 	/* Linux 8-bit I2C packing: MSB on the wire, LSB byte first in FIFO. */
+-	touch_wr(st.se, 0x254, 0);
+-	touch_wr(st.se, 0x260, SE_PACK0);
+-	touch_wr(st.se, 0x264, SE_PACK1);
+-	touch_wr(st.se, 0x284, SE_PACK0);
+-	touch_wr(st.se, 0x288, SE_PACK1);
+-	touch_wr(st.se, SE_TX_WM, 0);
+-	touch_wr(st.se, 0x810, 0);
+-	touch_wr(st.se, 0x814, ((rx >> 16) & 0x3fu) - 1u);
+-	touch_wr(st.se, SE_IRQ_EN, SE_EVENTS);
++	touch_wr(se, 0x254, 0);
++	touch_wr(se, 0x260, SE_PACK0);
++	touch_wr(se, 0x264, SE_PACK1);
++	touch_wr(se, 0x284, SE_PACK0);
++	touch_wr(se, 0x288, SE_PACK1);
++	touch_wr(se, SE_TX_WM, 0);
++	touch_wr(se, 0x810, 0);
++	touch_wr(se, 0x814, ((rx >> 16) & 0x3fu) - 1u);
++	touch_wr(se, SE_IRQ_EN, SE_EVENTS);
+ 	printf("SWEET TOUCH: packing tx=%#x/%#x rx=%#x/%#x gran=%#x\n",
+-	    touch_rd(st.se, 0x260), touch_rd(st.se, 0x264),
+-	    touch_rd(st.se, 0x284), touch_rd(st.se, 0x288), touch_rd(st.se, 0x254));
+-	if (touch_rd(st.se, 0x260) != SE_PACK0 || touch_rd(st.se, 0x264) != SE_PACK1 ||
+-	    touch_rd(st.se, 0x284) != SE_PACK0 || touch_rd(st.se, 0x288) != SE_PACK1 ||
+-	    touch_rd(st.se, 0x254) != 0) {
++	    touch_rd(se, 0x260), touch_rd(se, 0x264),
++	    touch_rd(se, 0x284), touch_rd(se, 0x288), touch_rd(se, 0x254));
++	if (touch_rd(se, 0x260) != SE_PACK0 || touch_rd(se, 0x264) != SE_PACK1 ||
++	    touch_rd(se, 0x284) != SE_PACK0 || touch_rd(se, 0x288) != SE_PACK1 ||
++	    touch_rd(se, 0x254) != 0) {
+ 		printf("SWEET TOUCH: packing readback mismatch; probes skipped\n");
+ 		return false;
+ 	}
+-	if ((touch_rd(st.se, SE_TX_COUNT) & 0xfffffffu) ||
+-	    (touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu)) {
++	if ((touch_rd(se, SE_TX_COUNT) & 0xfffffffu) ||
++	    (touch_rd(se, SE_RX_COUNT) & 0x1ffffffu)) {
+ 		printf("SWEET TOUCH: inherited FIFO data; probes skipped\n");
+ 		return false;
+ 	}
+ 	return true;
+ }
+ 
++static bool
++touch_se_init(void)
++{
++	return touch_se_init_at(st.se, "se7");
++}
++
++/*
++ * GENI SE transport shared with the other touch controllers.
++ *
++ * sweet_fts.c drives the Mi 8's QUPv3 SE14 (i2c@a98000) with the same engine
++ * code, so the SE block is a parameter here: one image serves several
++ * controllers on different serial engines. The TLMM helper is shared for the
++ * same reason (the FTS reset and IRQ pins live in the NORTH tile).
++ */
++int
++sweet_geni_xfer(vm_offset_t se, uint8_t addr, const uint8_t *tx, unsigned nt,
++    uint8_t *rx, unsigned nr, bool stretch)
++{
++	return touch_msg_at(se, addr, tx, nt, rx, nr, stretch);
++}
++
++int
++sweet_geni_se_init(vm_offset_t se, const char *who)
++{
++	return touch_se_init_at(se, who) ? 0 : ENOTSUP;
++}
++
++void
++sweet_gpio_at(vm_offset_t base, unsigned pin, unsigned mux, unsigned pull,
++    unsigned drive, bool out, bool high)
++{
++	touch_gpio_at(base, pin, mux, pull, drive, out, high);
++}
++
+ /* ------------------------------------------------------------------ fajita */
+ 
+ static uint8_t f01_query, f01_cmd, f01_ctrl, f01_data;
