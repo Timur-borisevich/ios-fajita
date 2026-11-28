@@ -46,7 +46,10 @@ BOARDS = {
     ),
     'dipper': dict(
         FB=0x9d400000, FB_SIZE=0x02400000, FB_W=1080, FB_H=2248,
-        HIGH_MEM_SIZE=0x80000000,
+        # Live FDT of this 6 GB unit: 0x80000000+0xc0000000 and
+        # 0x140000000+0xbd4a0000, so the clean RAM above 4G is
+        # 0x100000000..0x1fd4a0000 = 0xfd4a0000.
+        HIGH_MEM_SIZE=0xfd4a0000,
         compat=[b'xiaomi,dipper'],
     ),
 }
