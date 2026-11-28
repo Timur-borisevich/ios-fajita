@@ -109,7 +109,7 @@ brings up all eight cores with the Mi 8 panel geometry.
    the end — a watcher that only looks for the file name flashes a
    half-written image.
 
-### ST FTS touch driver (patches 0215–0217)
+### ST FTS touch driver (patches 0215–0218)
 
 `bsd/dev/sweet_fts.c` drives the Mi 8's ST FTS controller. It reuses the QUPv3
 FIFO engine from `bsd/dev/sweet_touch.c` (patch 0215 makes the serial engine a
@@ -132,6 +132,13 @@ Enable with `sweetsfts=1`; **off by default**, so fajita's RMI4 path
 `sweetsfts_noclk`, `sweetsfts_norc`, `sweetsfts_norail`, plus
 `sweetsfts_gccmask`/`sweetsfts_cbcr`/`sweetsfts_rcg` and
 `sweetsfts_xraw`/`sweetsfts_yraw`/`sweetsftsdelay`.
+
+Patch series: 0215 makes the QUPv3 engine in `sweet_touch.c` take the serial
+engine as a parameter (the FTS driver reuses that transport instead of
+copying it, and the TLMM helper is shared the same way); 0216 adds
+`sweet_rpmh_vreg_enable_at()` so the driver can use the Mi 8 apps RSC
+without changing fajita's defaults; 0217 adds `bsd/dev/sweet_fts.c`; 0218
+wires it up (`bsd/conf/files`, `sweet_ufs.c`).
 
 Still open (needs a device):
 
