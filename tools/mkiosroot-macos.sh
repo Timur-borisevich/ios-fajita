@@ -61,7 +61,10 @@ mount_img() {          # mount_img IMAGE NAME -> echoes the mount point
 	local img=$1 name=$2 mp="$work/$2"
 	mkdir -p "$mp"
 	detach_stale "$img"
-	hdiutil attach -readonly -nobrowse -mountpoint "$mp" "$img" >/dev/null
+	# -owners on: without it macOS mounts the APFS volume "noowners" and every
+	# file shows up as owned by the mounting user (root), so the whole iOS root
+	# would end up root:root instead of root:wheel / mobile:mobile (501).
+	hdiutil attach -readonly -owners on -nobrowse -mountpoint "$mp" "$img" >/dev/null
 	# A UDIF with an APFS container inside mounts the container's volume; if
 	# that volume is not the rootfs the copy below would silently produce an
 	# empty image (that is exactly what happened once). Check the layout of an
