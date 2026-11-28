@@ -1,9 +1,9 @@
 diff --git a/bsd/dev/sweet_fts.c b/bsd/dev/sweet_fts.c
 new file mode 100644
-index 0000000..e07ebe6
+index 0000000..b8d0c4a
 --- /dev/null
 +++ b/bsd/dev/sweet_fts.c
-@@ -0,0 +1,524 @@
+@@ -0,0 +1,529 @@
 +/*
 + * ST FTS (FingerTipS) touch controller for the Xiaomi Mi 8 (dipper, SDM845).
 + *
@@ -494,6 +494,11 @@ index 0000000..e07ebe6
 +				}
 +			} else {
 +				errors = 0;
++				if ((ticks % 300u) == 0) {
++					/* The raw range tells how to set sweetsfts_xraw/yraw. */
++					printf("SWEET FTS: raw max x=%d y=%d\n",
++					    fs.max_x, fs.max_y);
++				}
 +			}
 +		}
 +		fts_wait(10);
