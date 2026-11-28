@@ -1,9 +1,9 @@
 diff --git a/bsd/dev/sweet_fts.c b/bsd/dev/sweet_fts.c
 new file mode 100644
-index 0000000..510520a
+index 0000000..0904ea2
 --- /dev/null
 +++ b/bsd/dev/sweet_fts.c
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,519 @@
 +/*
 + * ST FTS (FingerTipS) touch controller for the Xiaomi Mi 8 (dipper, SDM845).
 + *
@@ -47,6 +47,8 @@ index 0000000..510520a
 +/* Mach MIG declaration is not included by BSD's exported thread.h. */
 +extern kern_return_t thread_terminate(thread_t);
 +extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++extern int sweet_rpmh_vreg_enable_at(const char *res, unsigned mv,
++    uint32_t rsc_pa, uint32_t tcs_pa);
 +extern void sweet_hid_touch(int finger, int down, int x, int y);
 +extern void sweet_hid_key(int key, int down);
 +/* GENI SE transport and the TLMM helper, owned by sweet_touch.c. */
@@ -427,8 +429,13 @@ index 0000000..510520a
 +	}
 +
 +	if (!norail) {
-+		/* The Mi 8 apps RSC is at 0x179c0000, not sweet's or fajita's. */
-+		int perr = sweet_rpmh_vreg_enable("ldoa28", FTS_AVDD_MV);
++		/*
++		 * The Mi 8 apps RSC is at 0x179c0000, not sweet's or fajita's;
++		 * a TCS write at the wrong base freezes the SoC, so the driver
++		 * hands its own bases to the RPMh helper.
++		 */
++		int perr = sweet_rpmh_vreg_enable_at("ldoa28", FTS_AVDD_MV,
++		    FTS_RSC_PA, FTS_TCS_PA);
 +		printf("SWEET FTS: ldoa28 vote -> %d (rsc %#x tcs %#x)\n", perr,
 +		    FTS_RSC_PA, FTS_TCS_PA);
 +		if (perr) {

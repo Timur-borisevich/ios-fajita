@@ -1,0 +1,62 @@
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 06b7fea..f1b83d2 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -13,6 +13,8 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++int sweet_rpmh_vreg_enable_at(const char *res, unsigned mv, uint32_t rsc_pa,
++    uint32_t tcs_pa);
+ 
+ /* Live downstream DT has two positional reg entries, no reg-names. */
+ #define RH_RSC_PA       0x18220000u     /* sweet (SM7150) default */
+@@ -27,6 +29,7 @@ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+  */
+ static uint32_t rh_rsc_pa = RH_RSC_PA, rh_tcs_pa = RH_TCS_PA;
+ static bool rh_bases_parsed;
++static bool rh_rsc_set, rh_tcs_set;
+ 
+ static void
+ rh_bases(void)
+@@ -39,10 +42,12 @@ rh_bases(void)
+ 	rh_bases_parsed = true;
+ 	if (PE_parse_boot_argn("rpmhrsc", &v, sizeof(v)) && v) {
+ 		rh_rsc_pa = v;
++		rh_rsc_set = true;
+ 	}
+ 	v = 0;
+ 	if (PE_parse_boot_argn("rpmhtcs", &v, sizeof(v)) && v) {
+ 		rh_tcs_pa = v;
++		rh_tcs_set = true;
+ 	}
+ }
+ #define RH_TCS_SIZE     0x3000u
+@@ -354,6 +359,27 @@ rh_send(uint32_t address, unsigned mv)
+ 	return 0;
+ }
+ 
++/*
++ * Board hint for a client that lives on another apps RSC: the Mi 8 (dipper)
++ * has its apps RSC at 0x179c0000, not sweet's 0x18220000 or fajita's
++ * 0x179e0000, and a TCS write at the wrong base hangs the bus and freezes
++ * the SoC. The boot args (rpmhrsc=, rpmhtcs=) still win over the hint, and a
++ * hint never overrides a mapping that is already in use.
++ */
++int
++sweet_rpmh_vreg_enable_at(const char *res, unsigned mv, uint32_t rsc_pa,
++    uint32_t tcs_pa)
++{
++	rh_bases();
++	if (!rh_rsc_set && !rh_rsc && rsc_pa) {
++		rh_rsc_pa = rsc_pa;
++	}
++	if (!rh_tcs_set && !rh_tcs && tcs_pa) {
++		rh_tcs_pa = tcs_pa;
++	}
++	return sweet_rpmh_vreg_enable(res, mv);
++}
++
+ int
+ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ {
