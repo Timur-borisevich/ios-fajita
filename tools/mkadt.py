@@ -35,6 +35,21 @@ GICR, GICR_SIZE = 0x17a60000, 0x100000
 FB, FB_SIZE = 0x9d400000, 0x02400000       # fajita cont_splash_region
 SWEET_ECID = 0x5357454554000001  # 'SWEET' + 1, synthetic
 FB_W, FB_H, FB_STRIDE = 1080, 2340, 1080 * 4
+# Per-board overrides. The Mi 8 (dipper) has the same splash framebuffer and
+# the same SoC addresses; only the panel height (2248 instead of 2340), the
+# size of the upper RAM bank and the board id string differ.
+BOARDS = {
+    'fajita': dict(
+        FB=0x9d400000, FB_SIZE=0x02400000, FB_W=1080, FB_H=2340,
+        HIGH_MEM_SIZE=0x17c8a0000,
+        compat=[b'oneplus,fajita'],
+    ),
+    'dipper': dict(
+        FB=0x9d400000, FB_SIZE=0x02400000, FB_W=1080, FB_H=2248,
+        HIGH_MEM_SIZE=0x80000000,
+        compat=[b'xiaomi,dipper'],
+    ),
+}
 # Internal UFS host (ufshc@1d84000 "ufs_mem"); QEMU virt has none
 UFS, UFS_SIZE = 0x01d84000, 0x3000
 TIMEBASE = 19200000
@@ -154,8 +169,16 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, mem_size=None):
+def build(seed=None, qemu=False, highmem=False, mem_size=None, board='fajita'):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
+    global FB, FB_SIZE, FB_W, FB_H, FB_STRIDE, HIGH_MEM_SIZE
+    if board not in BOARDS:
+        raise SystemExit(f'unknown board {board} (known: {", ".join(BOARDS)})')
+    b = BOARDS[board]
+    FB, FB_SIZE = b['FB'], b['FB_SIZE']
+    FB_W, FB_H = b['FB_W'], b['FB_H']
+    FB_STRIDE = FB_W * 4
+    HIGH_MEM_SIZE = b['HIGH_MEM_SIZE']
     phys_base, mem_size_default = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     mem_size = mem_size if mem_size is not None else mem_size_default
     # Panic-log region: the last PANIC_LOG_SIZE bytes of the dram range, so it is
@@ -316,10 +339,13 @@ def build(seed=None, qemu=False, highmem=False, mem_size=None):
     # Identity of the iPhone X whose userland runs here: compatible[0] is
     # hw.model/hw.target (D22AP), model is hw.machine/hw.product
     # (iPhone10,3). 'xiaomi,sweet' stays because SweetPlatformExpert matches
-    # that string; the fajita/sdm845 strings are informational for now.
+    # that string; the board string (oneplus,fajita / xiaomi,dipper) is
+    # informational for now.
+    board_compat = b''.join(cstr(c.decode()) if isinstance(c, bytes) else cstr(c)
+                             for c in BOARDS[board]['compat'])
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') + cstr('oneplus,fajita') + cstr('qcom,sdm845') + cstr('AppleARM')),
+        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') + board_compat + cstr('qcom,sdm845') + cstr('AppleARM')),
         ('model', cstr('iPhone10,3')),
         ('target-type', cstr('D22')),
         ('target-sub-type', cstr('D22AP')),
@@ -333,11 +359,14 @@ if __name__ == '__main__':
     # --dram-size=0x... overrides the dram size (A/B tests, e.g. the
     # sweet-proven 0xfcc00000); the panic region is still carved from the top.
     override = None
+    board = 'fajita'
     for a in sys.argv:
         if a.startswith('--dram-size='):
             override = int(a.split('=', 1)[1], 0)
+        elif a.startswith('--board='):
+            board = a.split('=', 1)[1]
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
-                 mem_size=override)
+                 mem_size=override, board=board)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

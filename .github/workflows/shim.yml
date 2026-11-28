@@ -1,0 +1,79 @@
+name: shim
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "Board to build the shim for (dipper = Xiaomi Mi 8, fajita = OnePlus 6T)"
+        default: "dipper"
+      payload:
+        description: "1 = build the XNU payload as well (needs the xnu-kernel artifact), 0 = diagnostics only"
+        default: "0"
+  push:
+    branches: [main]
+    paths:
+      - "shim/**"
+      - "tools/dipper.env"
+      - "tools/fajita.env"
+      - "dtb/**"
+      - ".github/workflows/shim.yml"
+
+concurrency:
+  group: shim-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu cpio
+          pip install --quiet mkbootimg
+          aarch64-linux-gnu-gcc --version | head -1
+          mkbootimg --version
+
+      - name: Build the shim (no payload: diagnostics)
+        env:
+          BOARD: ${{ inputs.board || 'dipper' }}
+        run: |
+          set -euo pipefail
+          # SHIM_HDR=1: header v1 with the gzipped Image and the board DTB
+          # appended - the stock layout of both the OnePlus 6T and the Mi 8.
+          SHIM_HDR=1 BOARD="$BOARD" shim/build.sh
+          ls -l shim/out
+
+      - name: Build the shim with the XNU payload
+        if: ${{ inputs.payload == '1' }}
+        env:
+          BOARD: ${{ inputs.board || 'dipper' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The kernel comes from the latest successful xnu.yml run of this repo.
+          run_id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow xnu.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          echo "xnu run: $run_id"
+          mkdir -p xnu/out
+          gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n xnu-kernel -D xnu/out
+          ls -l xnu/out
+          BOARD="$BOARD" tools/build-$BOARD.sh
+
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p out
+          cp shim/out/shim-boot.img out/ 2>/dev/null || true
+          cp shim/out/dipper.adt out/ 2>/dev/null || true
+          cp shim/out/fajita.adt out/ 2>/dev/null || true
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shim-boot
+          path: out/
+          if-no-files-found: warn

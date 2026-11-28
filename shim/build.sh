@@ -5,15 +5,26 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 MKBOOTIMG=${MKBOOTIMG:-mkbootimg}
+# Board: fajita (OnePlus 6T) or dipper (Mi 8). The board env file carries the
+# panel geometry and the default board DTB.
+BOARD=${BOARD:-fajita}
+ENVFILE=../tools/${BOARD}.env
+[ -f "$ENVFILE" ] || { echo "error: no board env $ENVFILE" >&2; exit 1; }
+# shellcheck disable=SC1090
+. "$ENVFILE"
 # fajita2 = SDM845 v2.1 (the revision this phone reports); fajita0 is v2.
-DTB=${DTB:-../dtb/boot_unpacked/fajita2.dtb}
+DTB=${DTB:-../$DTB_DEFAULT}
 # 2 (default): header v2 with a real dtb section. 1: the stock fajita layout,
 # header v1 with the DTB appended to the kernel blob (no dtb section), which
-# the SDM845 ABL is known to accept.
+# the SDM845 ABL is known to accept. The Mi 8 stock boot.img uses the same
+# layout (gzip kernel + DTBs appended after the gzip stream), so it is 1 too.
 HDR=${SHIM_HDR:-2}
 CC=aarch64-linux-gnu-gcc
 OBJCOPY=aarch64-linux-gnu-objcopy
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra"
+# Board geometry from the env file (see tools/<board>.env).
+CFLAGS="$CFLAGS -DFB_BASE=${FB_BASE}UL -DFB_W=${FB_W} -DFB_H=${FB_H} -DFB_STRIDE=${FB_STRIDE}UL -DFB_PHYS=${FB_BASE}UL"
+echo "board=$BOARD fb=$FB_BASE ${FB_W}x${FB_H} dtb=$DTB hdr=$HDR"
 mkdir -p out
 for f in start.S shim.c console.c mmu.c fdt.c loader.c ufs.c; do
 	$CC $CFLAGS -c $f -o out/${f%.*}.o

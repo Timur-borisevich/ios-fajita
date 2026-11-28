@@ -1,10 +1,21 @@
 #pragma once
 #include <stdint.h>
 
-#define FB_BASE		0x9d400000UL	/* OnePlus 6T cont_splash_region (36 MiB) */
+/* Board geometry. The defaults are the OnePlus 6T (fajita); build.sh overrides
+ * them from tools/<board>.env (e.g. tools/dipper.env for the Mi 8, whose panel
+ * is 1080x2248). Both boards use the same splash framebuffer address. */
+#ifndef FB_BASE
+#define FB_BASE		0x9d400000UL	/* cont_splash_region (36 MiB) */
+#endif
+#ifndef FB_W
 #define FB_W		1080
+#endif
+#ifndef FB_H
 #define FB_H		2340
+#endif
+#ifndef FB_STRIDE
 #define FB_STRIDE	(FB_W * 4)	/* a8r8g8b8, matches mainline simplefb */
+#endif
 
 #define RED	0xffff0000U
 #define BLUE	0xff0000a0U

@@ -1,7 +1,10 @@
 #pragma once
 #include <stdint.h>
 
+/* Same splash framebuffer as console.h; build.sh overrides it per board. */
+#ifndef FB_PHYS
 #define FB_PHYS	0x9d400000UL
+#endif
 
 struct mmu_info {
 	uint64_t img_lo, img_hi, ttbr;
