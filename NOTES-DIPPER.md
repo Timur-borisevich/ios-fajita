@@ -5,10 +5,13 @@ Status: **bring-up**. Base is [`edi194/ios-fajita`](https://github.com/edi194/io
 board-data change.
 
 Target: Xiaomi Mi 8 (`dipper`), Qualcomm SDM845, 4×Cortex-A55 + 4×Cortex-A75,
-ARMv8.2-A, 6/8 GB RAM, 1080×2248 AMOLED, UFS 2.1, A/B slots.
+ARMv8.2-A, 6/8 GB RAM, 1080×2248 AMOLED, UFS 2.1. **No A/B slots**: the ABL
+reports a single 64 MiB `boot` partition (`partition-type:boot:raw`), so the
+shim replaces the running boot image. Rollback is
+`fastboot flash boot backup/halcyon-gms-boot.img`.
 
 > Experimental, security-off bring-up. The iOS root goes into `userdata`
-> (Android data is erased). Keep `boot_a`/`boot_b` backups and never touch
+> (Android data is erased). Keep a `boot` backup and never touch
 > `persist`, `modemst*`, `fsg`, `xbl`, `abl`, `tz`.
 
 ## What the Mi 8 shares with fajita
@@ -77,14 +80,40 @@ If the screen shows the shim text with the memory map and the UFS probe
 result, the port has a live hardware foundation; the RAM numbers then go into
 `tools/dipper.env` (`RAM_HIGH_SIZE`) and `tools/mkadt.py`.
 
-## Open questions (must be answered on the phone)
+## Bring-up log (2026-11-28) — iOS 16.7.16 boots on the Mi 8
 
-1. **Upper RAM bank** — the live FDT print gives it; 6 GB units have ~2 GiB
-   above 4 GiB, 8 GB units ~4 GiB.
-2. **Board variant** — `dtb/dipper/dipper.dtb` is currently the "P0 v2.1"
-   variant; the unit's own live tree (Halcyon `/proc/device-tree`) gives the
-   exact one.
-3. **Does the Mi 8 ABL keep the panel scanning the splash region after the
-   hand-off?** If the screen goes black, a real DSI/MDP driver is needed.
-4. **ST FTS driver** — the Mi 8 touch (I²C `0xa98000`, addr `0x49`) needs its
-   own HID driver; the RMI4 one from fajita is useless here.
+**MILESTONE: the iOS userspace runs on the Mi 8.** Apple `launchd` starts from
+the iPhone X (D22AP) root on the UFS `userdata` partition, and the kernel
+brings up all eight cores with the Mi 8 panel geometry.
+
+| Step | Result |
+|---|---|
+| Shim (diagnostics) | booted, printed the live FDT memory map and the read-only UFS probe on the splash framebuffer |
+| RAM map of this unit | `/memory` = `0x80000000+0xc0000000` and `0x140000000+0xbd4a0000` → the clean range above 4 GiB is `0x100000000..0x1fd4a0000` = `0xfd4a0000` (3.945 GiB). It is the **6 GB** variant. `RAM_HIGH_SIZE=0xfd4a0000` in `tools/dipper.env`, `BOARDS['dipper']['HIGH_MEM_SIZE']` likewise |
+| XNU kernel | boots; `cpu=0..7 came alive: SG11 OK`, `MAC Framework successfully initialized`, `AppleCLCD 1080x2248 stride 4320 at 0x9d400000` (presented as 1125×2436) |
+| iOS root | built by `tools/mkiosroot-macos.sh` (179 359 files + the OS/App cryptexes, `sweet-root-tweaks.py` applied), flashed as a sparse image into `userdata` |
+| Userspace | `launchd` → `andemond mode` → `lo0` up → boot tasks. The `not in trust cache` lines for the dyld shared cache are expected: the root is unsealed, `launchd_unsecure_cache=1` maps it anyway |
+
+### The two traps that cost the most time
+
+1. **Boot image layout.** The ABL takes the kernel from file offset
+   `page_size` (0x1000), *not* from `kernel_addr` (0x8000) — the stock Mi 8
+   boot.img has its gzipped kernel at 0x1000. Our `tools/mkbootimg.py` wrote
+   the sections at the load addresses, so the ABL loaded a hole of zeroes and
+   the phone dropped straight back into fastboot. Sections are now placed at
+   page-aligned file offsets; the addresses stay in the header only.
+2. **`userdata` flash.** The sparse image is ~12 GiB, so it only goes over as
+   a sparse image with `fastboot -S 512M flash userdata` (a raw 16 GiB image
+   kills the fastboot client at ~2.6 GB RSS). The sparse conversion takes
+   minutes, so the file must be written under a temporary name and renamed at
+   the end — a watcher that only looks for the file name flashes a
+   half-written image.
+
+### Still open
+
+* **ST FTS touch** — the Mi 8 touch (I²C `0xa98000`, addr `0x49`, irq gpio 31,
+  reset gpio 32) needs its own HID driver; fajita's RMI4 driver does not apply.
+  `sweettouch=0` until then, so the lock screen cannot be swiped.
+* **PM8998 keys** — `sweetkeys=0` for the same reason.
+* **GPU** — still the fajita stage-1 probe (read-only), no Metal yet.
+
