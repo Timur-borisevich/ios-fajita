@@ -210,6 +210,11 @@ mounted=0
 hdiutil detach "$dev" >/dev/null 2>&1
 
 # --- Android sparse for fastboot --------------------------------------------
-python3 "$here/sparse_tool.py" r2s "$out" "$out.simg"
+# Write the sparse image under a temporary name and rename it at the end: a
+# file that exists under the final name is then always a complete image.
+# (The conversion of a 16 GiB volume takes minutes, and a watcher that only
+# looks for the file name would otherwise flash a half-written image.)
+python3 "$here/sparse_tool.py" r2s "$out" "$out.simg.tmp"
+mv "$out.simg.tmp" "$out.simg"
 ls -la "$out" "$out.simg"
 echo "done: $out (raw) and $out.simg (sparse)"
