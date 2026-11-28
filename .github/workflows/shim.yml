@@ -37,7 +37,7 @@ jobs:
           aarch64-linux-gnu-gcc --version | head -1
           mkbootimg --version
 
-      - name: Build the shim (no payload: diagnostics)
+      - name: "Build the shim (no payload, diagnostics)"
         env:
           BOARD: ${{ inputs.board || 'dipper' }}
         run: |
