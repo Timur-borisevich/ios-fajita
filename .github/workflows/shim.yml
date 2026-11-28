@@ -33,9 +33,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu cpio
-          pip install --quiet mkbootimg
           aarch64-linux-gnu-gcc --version | head -1
-          mkbootimg --version
 
       - name: "Build the shim (no payload, diagnostics)"
         env:
