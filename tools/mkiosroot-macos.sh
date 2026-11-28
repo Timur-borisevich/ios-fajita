@@ -21,9 +21,11 @@ work=$(mktemp -d /tmp/iosroot.XXXXXX)
 devs=()
 cleanup() {
 	for d in "${devs[@]:-}"; do
-		[ -n "$d" ] && hdiutil detach "$d" >/dev/null 2>&1 || true
+		[ -n "$d" ] && hdiutil detach -force "$d" >/dev/null 2>&1 || true
 	done
-	rm -rf "$work"
+	# The mounted read-only volumes cannot be removed with rm; that noise
+	# (dozens of "Read-only file system" lines) hides the real error.
+	rm -rf "$work" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -62,14 +64,16 @@ mount_img() {          # mount_img IMAGE NAME -> echoes the mount point
 	hdiutil attach -readonly -nobrowse -mountpoint "$mp" "$img" >/dev/null
 	# A UDIF with an APFS container inside mounts the container's volume; if
 	# that volume is not the rootfs the copy below would silently produce an
-	# empty image (that is exactly what happened once). Fail loudly instead.
+	# empty image (that is exactly what happened once). Check the layout of an
+	# iOS root instead of counting entries: it has 16 of them (System, usr,
+	# private, bin, sbin, Library, ...).
 	local n
 	n=$(ls -A "$mp" 2>/dev/null | wc -l | tr -d ' ')
 	echo "mounted $img at $mp ($n entries)"
-	if [ "$n" -lt 20 ]; then
-		echo "ERROR: $mp looks empty ($n entries) - the APFS volume of $img" >&2
-		echo "       is not the root filesystem; check 'hdiutil info' for the" >&2
-		echo "       other volumes of this container." >&2
+	if [ ! -d "$mp/System" ] || [ ! -d "$mp/usr" ]; then
+		echo "ERROR: $mp is not an iOS root filesystem (no System/usr)" >&2
+		echo "       the APFS volume of $img is a different one;" >&2
+		echo "       check 'hdiutil info' for the other volumes." >&2
 		ls -A "$mp" 2>&1 | head -20 >&2
 		exit 1
 	fi
