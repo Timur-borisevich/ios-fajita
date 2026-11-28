@@ -28,10 +28,37 @@ cleanup() {
 trap cleanup EXIT
 
 # --- mount the three APFS images read-only -----------------------------------
+# A previous run that was killed leaves the images attached; hdiutil then
+# refuses to attach them again ("resource busy"). Detach whatever belongs to
+# our image paths first.
+detach_stale() {
+	local img=$1 dev
+	for dev in $(hdiutil info | awk -v p="$img" '
+		/^image-path/ { match_img = (index($0, p) > 0) }
+		match_img && /^\/dev/ { print $1 }'); do
+		echo "detaching stale $dev"
+		hdiutil detach -force "$dev" >/dev/null 2>&1 || true
+	done
+}
+
 mount_img() {          # mount_img IMAGE NAME -> echoes the mount point
 	local img=$1 name=$2 mp="$work/$2"
 	mkdir -p "$mp"
+	detach_stale "$img"
 	hdiutil attach -readonly -nobrowse -mountpoint "$mp" "$img" >/dev/null
+	# A UDIF with an APFS container inside mounts the container's volume; if
+	# that volume is not the rootfs the copy below would silently produce an
+	# empty image (that is exactly what happened once). Fail loudly instead.
+	local n
+	n=$(ls -A "$mp" 2>/dev/null | wc -l | tr -d ' ')
+	echo "mounted $img at $mp ($n entries)"
+	if [ "$n" -lt 20 ]; then
+		echo "ERROR: $mp looks empty ($n entries) - the APFS volume of $img" >&2
+		echo "       is not the root filesystem; check 'hdiutil info' for the" >&2
+		echo "       other volumes of this container." >&2
+		ls -A "$mp" 2>&1 | head -20 >&2
+		exit 1
+	fi
 	echo "$mp"
 }
 # The OS image is a UDIF with an APFS volume inside; the cryptexes are raw
@@ -73,12 +100,24 @@ cleanup_mount() { umount "$work/root" >/dev/null 2>&1 || true; }
 trap 'cleanup_mount; cleanup' EXIT
 
 copy() {
+	local rc=0 n
 	echo "copying $1 -> ${2#$work/root}"
 	mkdir -p "$2"
 	# /dev holds device nodes, which HFS+ cannot store (and which XNU's devfs
 	# recreates at boot anyway) - the Linux build skips them the same way,
 	# because apfs-fuse does not expose them.
-	rsync -aH --numeric-ids --exclude='/dev/*' "$1/" "$2/"
+	# rsync must not abort the whole build on a single bad file: log its
+	# errors and keep the rest, then verify the result below.
+	rsync -aH --numeric-ids --exclude='/dev/*' "$1/" "$2/" >"$work/rsync.log" 2>&1 || rc=$?
+	rc=${rc:-0}
+	if [ "$rc" -ne 0 ]; then
+		echo "WARNING: rsync exited with $rc, errors:" >&2
+		tail -20 "$work/rsync.log" >&2
+	fi
+	local n
+	n=$(find "$2" -type f 2>/dev/null | wc -l | tr -d ' ')
+	echo "copied $n files into ${2#$work/root}"
+	[ "$n" -gt 1000 ] || { echo "ERROR: only $n files copied - the source volume was empty" >&2; exit 1; }
 }
 copy "$os_root" "$work/root"
 copy "$sysos_root" "$work/root/private/preboot/Cryptexes/OS"
