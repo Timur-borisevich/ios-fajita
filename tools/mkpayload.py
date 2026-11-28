@@ -195,7 +195,13 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, blob_paths=None):
     struct.pack_into('<7Q', out, 0x10, virt_base, m['entry'], adt_off, len(adt_blob), kernel_end,
                      PHYS_BASE, MEM_SIZE)
     extra = ''.join(' sweetfw%d=%#x:%#x' % (i, pa, n) for i, (pa, n) in enumerate(blobs))
-    cl = (cmdline + extra).encode()[:BOOT_LINE_LENGTH - 1]
+    cl = (cmdline + extra).encode()
+    if len(cl) > BOOT_LINE_LENGTH - 1:
+        # The boot-args field is BOOT_LINE_LENGTH bytes. Truncating silently
+        # would cut the tail of the command line - which is where sweetent=
+        # lives - and the kernel would then start with a half-parsed value.
+        raise SystemExit('command line is %d bytes, the limit is %d: %r'
+                         % (len(cl), BOOT_LINE_LENGTH - 1, cmdline + extra))
     out[CMDLINE:CMDLINE + len(cl)] = cl
     for i, t in enumerate(seg_table):
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)

@@ -537,3 +537,155 @@ fails. The container directory exists in our volume but is empty, and
 fajita's working configuration (`console129-noaccel.img`) had a **read-only
 root** and no data volume at all, so the closest replica of it is
 `out/boot-a9-novar-dipper.img` = `adreno=9`, correct RPMh, **no `sweetvar`**.
+
+### 2026-11-29 00:15 — the cause: no process on this port has entitlements
+
+The strings of the two libraries involved give the whole chain:
+
+```
+/usr/lib/system/libsystem_containermanager.dylib
+    com.apple.security.system-group-containers          <- the entitlement key
+    %@ not entitled for system group container %@
+    System group container with identifier %@ not found: %@
+    wellknownSystemGroupContainers                        <- includes
+    systemgroup.com.apple.mobilegestaltcache
+
+/usr/lib/libMobileGestalt.dylib
+    /private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist
+    Failed to look up system group container path: %llu
+    System group container path: %s should match expected gestalt cache path: %s
+    _MGServerCopyAnswer(%@) called outside of server
+    server_access_check denied access to question %@ for pid %d
+    CacheVersion / CacheData / CacheExtra / CacheUUID
+```
+
+`lsd` asks **containermanagerd** for the path of the system-group container
+`systemgroup.com.apple.mobilegestaltcache`. containermanagerd hands out that
+path only to a process that is **entitled** to it, and on this port **no
+process has entitlements at all**: the binaries in the restore image are
+ad-hoc signed (258 of 265 in /usr/libexec carry LC_CODE_SIGNATURE) but not
+one of them has a `__TEXT,__entitlements` section, and our AMFI (patch 0035)
+takes entitlements only from the signature. So the lookup fails, MobileGestalt
+reports "Failed to look up system group container path" and waits on a
+semaphore, lsd never finishes its first-boot seeding, keeps the LaunchServices
+context lock, and SpringBoard waits on that lock forever.
+
+The same missing entitlement explains the `iconservicesagent` crash loop: that
+daemon needs `systemgroup.com.apple.lsd.iconscache` (it is in the same
+wellknown list).
+
+**Patch 0219** (`xnu/patches/0219-sweet-amfi-command-line-entitlements.patch`)
+gives the entitlements from the command line instead:
+
+```
+sweetent=lsd=mgestalt,lsdicons;MobileGestaltHelper=mgestalt;iconservicesagent=lsdicons
+```
+
+The key is always `com.apple.security.system-group-containers` (the one
+libsystem_containermanager looks up); the binary is matched by the path of
+the file being exec'd, and a binary that is not named gets nothing.
+
+### 2026-11-29 00:40 — the first 0219 never applied, and could not have compiled
+
+The CI run of the first version of 0219 failed in 8 minutes on "one or more
+ios-fajita patches were not applied". Four separate defects, all of them in
+the patch rather than in the idea:
+
+* **The patch file ended without a newline.** The last line of the file was a
+  context line (` `) with no terminating `\n`, so `git apply` stopped reading
+  there and reported the whole file as corrupt (`error: corrupt patch at
+  ...:194`). A unified diff whose last line lacks a newline needs the
+  `\ No newline at end of file` marker.
+* **Hunk 2 carried two blank context lines** (` `) between the end of the
+  previous comment and `static void` - the file has no blank lines there, so
+  the search for the function failed. They were an artefact of editing the
+  patch by hand: a context line must be a line that really is in the file.
+* **`vnode_getpath()` does not exist in xnu.** The vnode path API is
+  `vn_getpath(struct vnode *, char *, int *)` (`bsd/sys/vnode.h`), and unlike
+  the older `vnode_getpath()` it does not enter the filesystem - which is what
+  a MAC hook wants. `PE_parse_boot_argn()` needs `<pexpert/pexpert.h>`, the
+  string functions need `<string.h>`, `MAXPATHLEN` needs `<sys/param.h>`.
+* **The full container identifiers did not fit in the command line.** The
+  boot-args field of the payload is 608 bytes (`char cmdline[608]` in
+  `tools/mkpayload.py`), the whole command line has to fit in it, and with the
+  full identifiers the line came to 618 bytes - `mkpayload.py` truncates
+  silently, so the tail of `sweetent=` would have been cut off. Groups are now
+  named by short aliases (`mgestalt`, `lsdicons`) that the kernel expands
+  through `sweet_system_groups[]`; a name that is not an alias is used as a
+  full identifier. The current command line is 517 bytes.
+
+**Rule for the next patches:** generate them from the real file. The tree the
+CI patches is `0025 + 0035 + 0036 + 0050 + 0064 + 0178 + 0179 + 0182`
+(applied in that order to `bsd/kern/sweet_amfi.c`), and `git apply` is strict
+about the hunk headers. `tools/check-hunk-counts.py` only checks the counts
+against the body, not the context against the tree - the context still has to
+be right.
+
+**Also learned:** `/private/var` is **not** optional on this port - without a
+data volume iOS's `mount-phase-2` boot task exits 1 and the kernel panics
+("userspace panic: boot task failure: mount-phase-2 - exited due to exit(1)"),
+because the port panics when a boot task exits non-zero. The closest replica
+of fajita's working configuration (read-only root) is therefore not
+reachable without making that panic non-fatal first.
+
+### 2026-11-29 01:00 — 0219 compiles and works, but the boot now dies EARLIER
+
+CI run 46197617255 is green: all 219 patches apply (including 0219) and the
+kernel builds. The image was flashed and iOS started (the Apple logo, then the
+console over it). But the boot **stopped earlier than the working a9 run**:
+
+| | working a9 | this run |
+|---|---|---|
+| console ring | 191 777 B, flush #43, 7 min alive | 29 264 B, flush #1 |
+| last boot task | `mount-phase-2` → lsd → SpringBoard | `data-protection` |
+| last line | `exec mobileactivationd` | `exec seputil` |
+
+`a9` ran `data-protection` → `init_data_protection: No SEP present on this
+device` → `finish-obliteration` → … → `mount-phase-2`. This run stops dead
+right after `exec seputil`: no panic, no `CRASH` line, the kernel simply stops
+producing console output (a hang, not a crash).
+
+**The AMFI mechanism itself works.** With `sweet_amfi_debug=1` the hook prints
+for every exec: `com.apple.xpc.launchd: 22 entitlements` (from the
+signature), `com.apple.mount: 4`, `com.apple.seputil: 3` - unchanged - and
+for the binaries without a signature: `no entitlements (none in the signature,
+none on the command line)`. So the new fallback branch is entered, `PE_parse_boot_argn()`
+is reached and returns without trouble. `sweetent=` itself **cannot** be the
+cause of this hang: lsd, iconservicesagent and MobileGestaltHelper never even
+started.
+
+**What else differs from the working run** - and this is the thing to check
+next:
+
+* the kernel has 0219 (the AMFI hook now calls `vn_getpath()` for every
+  signed binary, and prints for every signed binary);
+* the command line **lost `sweetfb_noconsole=1`**. In the working a9 run the
+  framebuffer console was muted (only the ring got the text); in this run the
+  console writes to the panel, which is what the user saw covering the Apple
+  logo;
+* the command line gained `sweet_amfi_debug=1` (≈50 extra `printf`s in the
+  MAC hook, each of which now also goes to the panel).
+
+**Next experiment** (no CI needed - only the boot image changes): same kernel
+`ios-fajita/xnu/out-ent/kernel.development.sweet`, command line = the working
+a9 line + `sweetent=` (so `sweetfb_noconsole=1` stays, `sweet_amfi_debug=1`
+goes away). 518 bytes. If that reaches lsd and SpringBoard, the culprit is the
+framebuffer console or the debug printing, not the entitlement mechanism.
+
+**`mkpayload.py` now refuses to truncate the command line.** It used to cut it
+at 607 bytes silently - that is exactly how the tail of `sweetent=` would have
+been lost.
+
+### 2026-11-29 01:05 — rolling the Mi 8 back to Halcyon
+
+`fastboot flash boot backup/halcyon-gms-boot.img` puts the original boot
+image back (its SHA256 is the same as `halcyon-dipper/gms_boot.img`), and the
+phone boots Android again. But it then **reboots in a loop**: `userdata` holds
+the iOS root, so Android has no `/data`. A full OTA install is needed
+(`adb sideload ota-halcyon_dipper-17.0-20261031-1643-Beta-GMS-signed.zip`),
+which rebuilds `/data`. The GMS build is the right one - the boot image that
+was on the phone is the GMS one.
+
+Note: `restore-dipper.sh` assumes A/B slots (`set_active`), and this phone has
+none ("Device does not support slots") - on the Mi 8 the rollback is always
+`fastboot flash boot <halcyon boot image>`.
