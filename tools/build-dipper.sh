@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the dipper (Xiaomi Mi 8) ADT + payload + shim boot image.
 #
-#   XNU_KERNEL=xnu/out/kernel.development.sweet DTB=dtb/dipper/dipper.dtb \
+#   XNU_KERNEL=xnu/out/kernel.development.sweet DTB=boards/dipper/dipper.dtb \
 #       tools/build-dipper.sh
 #
 # The Mi 8 shares the SDM845 platform with fajita (same splash framebuffer at
@@ -16,7 +16,7 @@ export PATH="$HOME/.local/bin:$PATH"
 . tools/dipper.env
 
 XNU_KERNEL=${XNU_KERNEL:-xnu/out/kernel.development.sweet}
-DTB=${DTB:-dtb/dipper/dipper.dtb}
+DTB=${DTB:-boards/dipper/dipper.dtb}
 ADT=${ADT:-shim/out/dipper.adt}
 PAYLOAD=${PAYLOAD:-shim/out/payload.bin}
 BOARD=dipper

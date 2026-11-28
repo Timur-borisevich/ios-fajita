@@ -24,7 +24,12 @@ HDR_SIZE_V2 = 1660       # boot_img_hdr_v2 (recovery_dtbo fields + header_size)
 
 
 def os_version_encode(spec):
-    """AOSP-style 'major.minor.patch' -> the packed os_version word."""
+    """AOSP-style 'major.minor.patch' -> the packed os_version word.
+
+    Only used for images built without a template (the boards whose stock
+    header is not at hand). The packing of the security patch level bits is
+    the one of the AOSP mkbootimg of the xnu-8796 era.
+    """
     try:
         major, minor, patch = (int(x) for x in spec.split('.'))
     except ValueError:
@@ -50,6 +55,12 @@ def build(args):
         hdr = bytearray(open(args.template, 'rb').read(HDR_SIZE))
         if len(hdr) < HDR_SIZE:
             raise SystemExit(f'{args.template}: not a boot header')
+        # The bootloader checks the os_version in the header against its own
+        # minimum, and the packing of that word is not the one this script
+        # implements, so the stock value stays as it is.
+        if args.os_version or args.os_patch_level:
+            raise SystemExit('--os_version/--os_patch_level cannot be combined with '
+                             '--template; the stock header value is kept')
     else:
         hdr = bytearray(HDR_SIZE)
         hdr[0:8] = MAGIC
