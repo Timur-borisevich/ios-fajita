@@ -103,18 +103,22 @@ devs+=("$dev")
 # (XNU replays the journal after a panic).
 newfs_hfs -v iOSRoot -s -J 512M "$dev"
 hdiutil detach "$dev" >/dev/null 2>&1
-dev=$(hdiutil attach -nomount "$out" | head -1 | awk '{print $1}')
-devs+=("$dev")
-# Mount with the ownership honoured (macOS defaults to noowners for images).
+# Mount it with the ownership honoured (macOS defaults to noowners for images).
+# `mount -t hfsplus -o owners` does not work any more: macOS 15 has no
+# /Library/Filesystems/hfsplus.fs/.../mount_hfsplus helper, so the mount
+# fails with "No such file or directory". hdiutil mounts the HFS+ volume of
+# the image itself and keeps the owners.
 mkdir -p "$work/root"
-mount -t hfsplus -o owners "$dev" "$work/root"
+dev=$(hdiutil attach -owners on -nobrowse -mountpoint "$work/root" "$out" |
+	head -1 | awk '{print $1}')
+devs+=("$dev")
 mounted=1
 # The ownership has to be honoured, otherwise every file would end up owned by
 # the mounting user and launchd would refuse to start its daemons.
 touch "$work/root/.ownertest"
 chown 0:0 "$work/root/.ownertest" || { echo "the volume is mounted without ownership" >&2; exit 1; }
 rm -f "$work/root/.ownertest"
-cleanup_mount() { umount "$work/root" >/dev/null 2>&1 || true; }
+cleanup_mount() { diskutil unmount force "$work/root" >/dev/null 2>&1 || true; }
 trap 'cleanup_mount; cleanup' EXIT
 
 copy() {
@@ -189,7 +193,7 @@ chmod 0600 "$work/root/private/var/keybags/systembag.kb"
 
 df -h "$work/root"
 echo "unmounting..."
-umount "$work/root"
+diskutil unmount force "$work/root" >/dev/null 2>&1 || true
 mounted=0
 hdiutil detach "$dev" >/dev/null 2>&1
 
