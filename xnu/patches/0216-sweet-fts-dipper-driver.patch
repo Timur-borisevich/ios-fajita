@@ -1,9 +1,9 @@
 diff --git a/bsd/dev/sweet_fts.c b/bsd/dev/sweet_fts.c
 new file mode 100644
-index 0000000..f84331b
+index 0000000..510520a
 --- /dev/null
 +++ b/bsd/dev/sweet_fts.c
-@@ -0,0 +1,504 @@
+@@ -0,0 +1,512 @@
 +/*
 + * ST FTS (FingerTipS) touch controller for the Xiaomi Mi 8 (dipper, SDM845).
 + *
@@ -80,6 +80,7 @@ index 0000000..f84331b
 +#define FTS_GCC_CBCR     0x18734u     /* SE14 CBCR: bit31 = CLK_OFF */
 +#define FTS_GCC_RCG      0x18738u     /* SE14 root clock gate */
 +#define FTS_VOTE_BIT     28u          /* SE index + 14, see fts_clocks() */
++#define FTS_VOTE_WRAP    (0x3u << 18) /* the QUPv3 wrapper AHB bits of the SE9 recipe */
 +
 +/* The Mi 8 apps RPMh RSC and its TCS (DT: rsc@179c0000, tcs-offset 0xd00). */
 +#define FTS_RSC_PA       0x179c0000u
@@ -121,7 +122,8 @@ index 0000000..f84331b
 +static struct {
 +	vm_offset_t se, gcc, gpio;
 +	bool started, dead;
-+	uint32_t contacts;                   /* touch bitmap */
++	uint32_t contacts;                   /* contacts reported by the chip */
++	uint32_t active;                     /* contacts already sent to the HID */
 +	uint32_t keys;                       /* key bitmap */
 +	int x[FTS_MAX_TOUCH], y[FTS_MAX_TOUCH];
 +	int xraw, yraw;                      /* raw coordinate range */
@@ -261,24 +263,27 @@ index 0000000..f84331b
 +	return (int)v;
 +}
 +
-+/* Same contact bookkeeping as the other touch drivers. */
++/*
++ * Same contact bookkeeping as the other touch drivers: fs.active holds what
++ * the HID service already knows, the argument is the new set.
++ */
 +static void
 +fts_report(uint32_t mask, const int *x, const int *y)
 +{
 +	for (unsigned id = 0; id < FTS_MAX_TOUCH; ++id) {
 +		uint32_t bit = 1u << id;
 +		if (mask & bit) {
-+			if (!(fs.contacts & bit) || x[id] != fs.x[id] ||
++			if (!(fs.active & bit) || x[id] != fs.x[id] ||
 +			    y[id] != fs.y[id]) {
 +				sweet_hid_touch((int)id, 1, x[id], y[id]);
 +			}
 +			fs.x[id] = x[id];
 +			fs.y[id] = y[id];
-+		} else if (fs.contacts & bit) {
++		} else if (fs.active & bit) {
 +			sweet_hid_touch((int)id, 0, fs.x[id], fs.y[id]);
 +		}
 +	}
-+	fs.contacts = mask;
++	fs.active = mask;
 +}
 +
 +/* One eight-byte FingerTipS event. */
@@ -303,12 +308,14 @@ index 0000000..f84331b
 +		fs.x[id] = fts_scale(rx, fs.xraw, FTS_PANEL_X);
 +		fs.y[id] = fts_scale(ry, fs.yraw, FTS_PANEL_Y);
 +		fs.contacts |= 1u << id;
++		fts_report(fs.contacts, fs.x, fs.y);
 +		break;
 +	}
 +	case FTS_EV_LEAVE: {
 +		unsigned id = ev[1] & 0x0fu;
 +		if (id < FTS_MAX_TOUCH) {
 +			fs.contacts &= ~(1u << id);
++			fts_report(fs.contacts, fs.x, fs.y);
 +		}
 +		break;
 +	}
@@ -362,7 +369,7 @@ index 0000000..f84331b
 +	(void)PE_parse_boot_argn("sweetsfts_norail", &norail, sizeof(norail));
 +	(void)PE_parse_boot_argn("sweetsfts_xraw", &fs.xraw, sizeof(fs.xraw));
 +	(void)PE_parse_boot_argn("sweetsfts_yraw", &fs.yraw, sizeof(fs.yraw));
-+	fs.gcc_mask = 1u << FTS_VOTE_BIT;
++	fs.gcc_mask = (1u << FTS_VOTE_BIT) | FTS_VOTE_WRAP;
 +	fs.gcc_cbcr = FTS_GCC_CBCR;
 +	fs.gcc_rcg = FTS_GCC_RCG;
 +	if (PE_parse_boot_argn("sweetsfts_gccmask", &v, sizeof(v)) && v) {
@@ -481,6 +488,7 @@ index 0000000..f84331b
 +	}
 +	fts_report(0, fs.x, fs.y);
 +out:
++	fts_report(0, fs.x, fs.y);
 +	(void)thread_terminate(current_thread());
 +	thread_block(THREAD_CONTINUE_NULL);
 +}
