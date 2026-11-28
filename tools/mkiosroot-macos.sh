@@ -141,10 +141,17 @@ copy() {
 		echo "WARNING: rsync exited with $rc, errors:" >&2
 		tail -20 "$work/rsync.log" >&2
 	fi
-	local n
-	n=$(find "$2" -type f 2>/dev/null | wc -l | tr -d ' ')
-	echo "copied $n files into ${2#$work/root}"
-	[ "$n" -gt 1000 ] || { echo "ERROR: only $n files copied - the source volume was empty" >&2; exit 1; }
+	local srcn dstn
+	srcn=$(find "$1" -type f 2>/dev/null | wc -l | tr -d ' ')
+	dstn=$(find "$2" -type f 2>/dev/null | wc -l | tr -d ' ')
+	echo "copied $dstn files into ${2#$work/root} (source has $srcn)"
+	# The check has to be relative: the main root has ~180k files, the OS
+	# cryptex ~1.5k and the App cryptex <1k, so a fixed limit would either
+	# pass an empty copy or reject a small but complete one. The /dev nodes
+	# are excluded from the copy, hence 90% and not 100%.
+	[ "$dstn" -gt 0 ] || { echo "ERROR: nothing copied from $1" >&2; exit 1; }
+	[ "$dstn" -ge $(( srcn * 9 / 10 )) ] || {
+		echo "ERROR: copied only $dstn of $srcn files from $1" >&2; exit 1; }
 }
 copy "$os_root" "$work/root"
 copy "$sysos_root" "$work/root/private/preboot/Cryptexes/OS"
