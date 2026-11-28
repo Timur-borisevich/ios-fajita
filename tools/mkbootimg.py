@@ -122,22 +122,27 @@ def build(args):
     while len(out) % page:
         out += b'\0'
 
-    def place(addr, blob):
-        """Write blob at the absolute address addr, padding the hole."""
+    def place(blob):
+        """Append a section to the image at the next page-aligned file offset.
+
+        The load addresses (kernel_addr/ramdisk_addr/dtb_addr) live in the
+        header only: the bootloader takes the kernel from file offset
+        page_size, the ramdisk from page_size + rnd(kernel_size) and so on -
+        exactly like the AOSP mkbootimg and like the stock Mi 8 boot.img,
+        whose gzipped kernel starts at file offset 0x1000 while its load
+        address is 0x8000. Placing the sections at the load addresses instead
+        makes the bootloader load a hole of zeroes.
+        """
         nonlocal out
-        while len(out) < addr:
-            out += b'\0'
-        if len(out) > addr:
-            raise SystemExit(f'address 0x{addr:x} is inside the previous section')
-        out += blob
         while len(out) % page:
             out += b'\0'
+        out += blob
 
-    place(kernel_addr, kernel)
-    if args.header_version >= 2 and dtb:
-        place(dtb_addr, dtb)
+    place(kernel)
     if ramdisk:
-        place(ramdisk_addr, ramdisk)
+        place(ramdisk)
+    if args.header_version >= 2 and dtb:
+        place(dtb)
 
     open(args.output, 'wb').write(bytes(out))
     print(f'{args.output}: {len(out)} bytes, kernel {len(kernel)} @0x{kernel_addr:x}, '
